@@ -22,6 +22,7 @@ type SessionCache struct {
 	entries    map[string]sessionEntry
 	ttl        time.Duration
 	stopCh     chan struct{}
+	stopOnce   sync.Once
 	generation uint64
 }
 
@@ -498,11 +499,12 @@ func (c *SessionCache) InvalidateAuth(authID string) {
 
 // Stop terminates the background cleanup goroutine.
 func (c *SessionCache) Stop() {
-	select {
-	case <-c.stopCh:
-	default:
-		close(c.stopCh)
+	if c == nil {
+		return
 	}
+	c.stopOnce.Do(func() {
+		close(c.stopCh)
+	})
 }
 
 func (c *SessionCache) cleanupLoop() {

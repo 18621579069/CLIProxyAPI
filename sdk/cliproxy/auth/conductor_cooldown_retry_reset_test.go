@@ -245,12 +245,13 @@ func TestCooldownRetryPreservesConfigDisabledCoolingExclusions(t *testing.T) {
 	})
 
 	t.Run("provider compat config disable cooling retains exclusion on retry", func(t *testing.T) {
+		disabled := true
 		manager := NewManager(nil, nil, nil)
 		manager.SetConfigSnapshot(&internalconfig.Config{
 			OpenAICompatibility: []internalconfig.OpenAICompatibility{
 				{
 					Name:           "custom-openai",
-					DisableCooling: true,
+					DisableCooling: &disabled,
 				},
 			},
 		})

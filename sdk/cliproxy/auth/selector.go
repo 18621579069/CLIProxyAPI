@@ -708,10 +708,11 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		return nil, err
 	}
 
-	cacheKey := provider + "::" + primaryID + "::" + model
+	modelKey := canonicalModelKey(model)
+	cacheKey := provider + "::" + primaryID + "::" + modelKey
 	fallbackKey := ""
 	if fallbackID != "" && fallbackID != primaryID {
-		fallbackKey = provider + "::" + fallbackID + "::" + model
+		fallbackKey = provider + "::" + fallbackID + "::" + modelKey
 	}
 	available = s.excludeSessionQuarantine(cacheKey, fallbackKey, available)
 	fallbackAuths := highestPriorityAuths(available)
@@ -904,9 +905,9 @@ func (s *SessionAffinitySelector) OnResult(res Result) {
 	}
 	// Use the affinity model namespace (the normalized Pick-time model) when present;
 	// fall back to the rewritten result model for metadata-absent callers.
-	nsModel := res.Model
+	nsModel := canonicalModelKey(res.Model)
 	if raw, ok := res.Options.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey].(string); ok && raw != "" {
-		nsModel = raw
+		nsModel = canonicalModelKey(raw)
 	}
 
 	cacheKey := ns + "::" + primaryID + "::" + nsModel
