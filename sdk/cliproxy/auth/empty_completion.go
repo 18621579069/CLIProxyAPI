@@ -507,6 +507,7 @@ type openAIResponseOutputItem struct {
 	Arguments        string                      `json:"arguments"`
 	Result           string                      `json:"result"`
 	Action           json.RawMessage             `json:"action"`
+	Results          json.RawMessage             `json:"results"`
 	Content          []openAIResponseContentPart `json:"content"`
 	EncryptedContent string                      `json:"encrypted_content"`
 	Summary          json.RawMessage             `json:"summary"`
@@ -953,7 +954,8 @@ func hasMeaningfulResponsesCallItem(item openAIResponseOutputItem) bool {
 		hasMeaningfulJSONArguments(item.Arguments) ||
 		strings.TrimSpace(item.Input) != "" ||
 		strings.TrimSpace(item.Result) != "" ||
-		nonEmptyJSONPayload(item.Action)
+		nonEmptyJSONPayload(item.Action) ||
+		nonEmptyJSONPayload(item.Results)
 }
 
 func hasMeaningfulResponsesImageGenerationCallItem(item openAIResponseOutputItem) bool {

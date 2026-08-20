@@ -766,6 +766,41 @@ func TestEmptyCompletionPredicate(t *testing.T) {
 			expected: true,
 		},
 		{
+			name:     "web_search_call non-stream populated results is not empty",
+			payload:  []byte(`{"object":"response","status":"in_progress","output":[{"type":"web_search_call","results":[{"url":"https://example.com"}]}],"usage":{"output_tokens":0}}`),
+			expected: false,
+		},
+		{
+			name:     "web_search_call non-stream empty results array is empty",
+			payload:  []byte(`{"object":"response","status":"in_progress","output":[{"type":"web_search_call","id":"call_1","call_id":"call_1","results":[]}],"usage":{"output_tokens":0}}`),
+			expected: true,
+		},
+		{
+			name:     "web_search_call non-stream null results is empty",
+			payload:  []byte(`{"object":"response","status":"in_progress","output":[{"type":"web_search_call","id":"call_1","call_id":"call_1","results":null}],"usage":{"output_tokens":0}}`),
+			expected: true,
+		},
+		{
+			name:     "web_search_call stream populated results is not empty",
+			payload:  []byte("data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"web_search_call\",\"status\":\"completed\",\"results\":[{\"url\":\"https://example.com\"}]}}\n\ndata: [DONE]\n\n"),
+			expected: false,
+		},
+		{
+			name:     "web_search_call stream id only and empty results array is empty",
+			payload:  []byte("data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"call_1\",\"call_id\":\"call_1\",\"type\":\"web_search_call\",\"status\":\"in_progress\",\"results\":[]}}\n\ndata: [DONE]\n\n"),
+			expected: true,
+		},
+		{
+			name:     "web_search_call stream id only and empty results object is empty",
+			payload:  []byte("data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"call_1\",\"call_id\":\"call_1\",\"type\":\"web_search_call\",\"status\":\"in_progress\",\"results\":{}}}\n\ndata: [DONE]\n\n"),
+			expected: true,
+		},
+		{
+			name:     "web_search_call stream id only and null results is empty",
+			payload:  []byte("data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"call_1\",\"call_id\":\"call_1\",\"type\":\"web_search_call\",\"status\":\"in_progress\",\"results\":null}}\n\ndata: [DONE]\n\n"),
+			expected: true,
+		},
+		{
 			name:     "gemini sse empty candidates array is empty",
 			payload:  []byte("data: {\"candidates\":[],\"usageMetadata\":{\"candidatesTokenCount\":0}}\n\n"),
 			expected: true,
@@ -3417,6 +3452,69 @@ func TestResponsesCallItemActionPayload(t *testing.T) {
 		}
 		if closed {
 			t.Fatal("readStreamBootstrap returned closed = true, want false")
+		}
+	})
+}
+
+func TestResponsesCallItemResultsPayload(t *testing.T) {
+	webSearchPopulatedResults := []byte("event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"ws_123\",\"call_id\":\"call_123\",\"type\":\"web_search_call\",\"status\":\"completed\",\"results\":[{\"url\":\"https://example.com/search\"}]}}\n\n")
+	emptyResultsItem := []byte("event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"ws_123\",\"call_id\":\"call_123\",\"type\":\"web_search_call\",\"status\":\"in_progress\",\"results\":[]}}\n\n")
+	emptyResultsObjectItem := []byte("event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"ws_123\",\"call_id\":\"call_123\",\"type\":\"web_search_call\",\"status\":\"in_progress\",\"results\":{}}}\n\n")
+	nullResultsItem := []byte("event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"ws_123\",\"call_id\":\"call_123\",\"type\":\"web_search_call\",\"status\":\"in_progress\",\"results\":null}}\n\n")
+
+	t.Run("web_search_call item with populated results marks meaningful and forwards", func(t *testing.T) {
+		var detector StreamBootstrapDetector
+		if !detector.Observe(webSearchPopulatedResults) {
+			t.Fatal("detector.Observe() = false for web_search_call with populated results, want true")
+		}
+		if !detector.HasMeaningfulOutput() {
+			t.Fatal("detector.HasMeaningfulOutput() = false for web_search_call with populated results, want true")
+		}
+	})
+
+	t.Run("responses call item with id and empty results array does not mark meaningful and allows failover", func(t *testing.T) {
+		var detector StreamBootstrapDetector
+		if detector.Observe(emptyResultsItem) {
+			t.Fatal("detector.Observe() = true for item with empty results array, want false")
+		}
+		if detector.HasMeaningfulOutput() {
+			t.Fatal("detector.HasMeaningfulOutput() = true for item with empty results array, want false")
+		}
+
+		errUpstream := errors.New("upstream failed after empty results item")
+		ch := make(chan cliproxyexecutor.StreamChunk, 2)
+		ch <- cliproxyexecutor.StreamChunk{Payload: emptyResultsItem}
+		ch <- cliproxyexecutor.StreamChunk{Err: errUpstream}
+		close(ch)
+		buffered, closed, err := readStreamBootstrap(context.Background(), ch)
+		if !errors.Is(err, errUpstream) {
+			t.Fatalf("readStreamBootstrap error = %v, want %v", err, errUpstream)
+		}
+		if len(buffered) != 0 {
+			t.Fatalf("readStreamBootstrap buffered = %d, want 0 on failover error", len(buffered))
+		}
+		if closed {
+			t.Fatal("readStreamBootstrap returned closed = true, want false")
+		}
+	})
+
+	t.Run("responses call item with id and empty results object does not mark meaningful and allows failover", func(t *testing.T) {
+		var detector StreamBootstrapDetector
+		if detector.Observe(emptyResultsObjectItem) {
+			t.Fatal("detector.Observe() = true for item with empty results object, want false")
+		}
+		if detector.HasMeaningfulOutput() {
+			t.Fatal("detector.HasMeaningfulOutput() = true for item with empty results object, want false")
+		}
+	})
+
+	t.Run("responses call item with id and null results does not mark meaningful and allows failover", func(t *testing.T) {
+		var detector StreamBootstrapDetector
+		if detector.Observe(nullResultsItem) {
+			t.Fatal("detector.Observe() = true for item with null results, want false")
+		}
+		if detector.HasMeaningfulOutput() {
+			t.Fatal("detector.HasMeaningfulOutput() = true for item with null results, want false")
 		}
 	})
 }
