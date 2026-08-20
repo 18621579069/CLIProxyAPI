@@ -1660,6 +1660,78 @@ func TestParseXAIWebsocketBareErrorFreeUsageExhaustedSetsRetryAfter(t *testing.T
 	}
 }
 
+func TestParseXAIWebsocketResponseFailedNestedError(t *testing.T) {
+	payload := []byte(`{"type":"response.failed","response":{"id":"resp_1","status":"failed","error":{"type":"overloaded_error","code":"overloaded_error","message":"Overloaded"}}}`)
+	err, ok := parseXAIWebsocketError(payload)
+	if !ok {
+		t.Fatal("expected response.failed with response.error to be recognized as xAI websocket error")
+	}
+	status, okStatus := err.(interface{ StatusCode() int })
+	if !okStatus || status.StatusCode() != http.StatusServiceUnavailable {
+		t.Fatalf("status = %#v, want 503", err)
+	}
+}
+
+func TestParseXAIWebsocketErrorStatusCodes(t *testing.T) {
+	tests := []struct {
+		name       string
+		payload    []byte
+		wantStatus int
+	}{
+		{
+			name:       "nested grpc resource exhausted with non-http code 8",
+			payload:    []byte(`{"type":"response.failed","response":{"status":"failed","error":{"code":8,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded"}}}`),
+			wantStatus: http.StatusTooManyRequests,
+		},
+		{
+			name:       "nested non-http numeric code 8 without symbolic sibling falls through to 500",
+			payload:    []byte(`{"type":"response.failed","response":{"status":"failed","error":{"code":8,"message":"Generic error"}}}`),
+			wantStatus: http.StatusInternalServerError,
+		},
+		{
+			name:       "genuine numeric http status code 429 preserved",
+			payload:    []byte(`{"type":"error","error":{"code":"429","message":"Too Many Requests"}}`),
+			wantStatus: http.StatusTooManyRequests,
+		},
+		{
+			name:       "symbolic grpc permission denied in error.status",
+			payload:    []byte(`{"type":"error","error":{"status":"PERMISSION_DENIED","message":"Forbidden"}}`),
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "symbolic grpc unauthenticated in error.status",
+			payload:    []byte(`{"type":"error","error":{"status":"UNAUTHENTICATED","message":"Unauthenticated"}}`),
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name:       "symbolic grpc unavailable in error.status",
+			payload:    []byte(`{"type":"error","error":{"status":"UNAVAILABLE","message":"Unavailable"}}`),
+			wantStatus: http.StatusServiceUnavailable,
+		},
+		{
+			name:       "symbolic grpc resource exhausted in response.error.type",
+			payload:    []byte(`{"type":"response.failed","response":{"status":"failed","error":{"type":"RESOURCE_EXHAUSTED","message":"Quota exceeded"}}}`),
+			wantStatus: http.StatusTooManyRequests,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err, ok := parseXAIWebsocketError(tt.payload)
+			if !ok {
+				t.Fatalf("expected payload to be recognized as xAI websocket error: %s", tt.payload)
+			}
+			statusErr, okStatus := err.(interface{ StatusCode() int })
+			if !okStatus {
+				t.Fatalf("expected error implementing StatusCode(), got %#v", err)
+			}
+			if got := statusErr.StatusCode(); got != tt.wantStatus {
+				t.Fatalf("StatusCode() = %d, want %d; payload = %s", got, tt.wantStatus, tt.payload)
+			}
+		})
+	}
+}
+
 func TestXAIWebsocketsExecuteStreamStopsOnBareErrorPayload(t *testing.T) {
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	releaseServer := make(chan struct{})
@@ -1721,4 +1793,45 @@ func TestXAIWebsocketsExecuteStreamStopsOnBareErrorPayload(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for bare upstream error")
 	}
+}
+
+// TestXAIWebsocketIDStateConcurrentLockContextCancellation is a red-proof regression test for the
+// non-context-aware per-state request lock (formerly state.requestMu). When two xAI requests derive the same stateSessionID
+// (no execution_session_id), the second blocks on the per-state lock; a stream-connect-timeout
+// cancels only the attempt context, which a sync.Mutex does not observe, leaving the request
+// stuck indefinitely. The lock must be cancellable via the request context.
+func TestXAIWebsocketIDStateConcurrentLockContextCancellation(t *testing.T) {
+	state := &xaiWebsocketIDState{}
+	if err := state.lockRequest(context.Background()); err != nil {
+		t.Fatalf("first lockRequest: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	blocked := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		close(blocked)
+		done <- state.lockRequest(ctx)
+	}()
+	<-blocked
+	// At this point the waiter is inside lockRequest; it can only acquire the semaphore or
+	// observe cancellation, never both.
+	cancel()
+	select {
+	case errLock := <-done:
+		if errLock == nil {
+			t.Fatal("second lockRequest succeeded despite cancelled context")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("second lockRequest did not observe cancellation (still blocked)")
+	}
+
+	// Unlock the holder and verify the released semaphore can be reacquired normally.
+	state.unlockRequest()
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel2()
+	if err := state.lockRequest(ctx2); err != nil {
+		t.Fatalf("lockRequest after unlock: %v", err)
+	}
+	state.unlockRequest()
 }

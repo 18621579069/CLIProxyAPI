@@ -3165,6 +3165,166 @@ func TestResponsesWebsocketExposesCyberPolicyRegardlessOfStatus(t *testing.T) {
 	}
 }
 
+func TestResponsesWebsocketRebuildsErrorPayloadWithoutRawEcho(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	tests := []struct {
+		name            string
+		errMsg          func() *interfaces.ErrorMessage
+		wantStatus      int
+		wantType        string
+		wantErrorType   string
+		wantCode        string
+		wantMessageSub  string
+		rejectSecretSub string
+	}{
+		{
+			name: "in-band upstream error with nested secret is redacted and bounded",
+			errMsg: func() *interfaces.ErrorMessage {
+				return &interfaces.ErrorMessage{
+					StatusCode: http.StatusBadGateway,
+					Error:      errors.New(`{"type":"error","error":{"type":"server_error","code":"upstream_failed","message":"provider failed: {\"api_key\":\"ws-inband-secret\"}","debug":{"token":"ws-inband-secret"}}}`),
+				}
+			},
+			wantStatus:      http.StatusBadGateway,
+			wantType:        "error",
+			wantErrorType:   "server_error",
+			wantCode:        "upstream_failed",
+			wantMessageSub:  "[REDACTED]",
+			rejectSecretSub: "ws-inband-secret",
+		},
+		{
+			name: "malformed json falls back to bounded server_error without raw echo",
+			errMsg: func() *interfaces.ErrorMessage {
+				return &interfaces.ErrorMessage{
+					StatusCode: http.StatusInternalServerError,
+					Error:      errors.New(`{"type":"error","error":{"secret":"malformed-ws-secret","code":`),
+				}
+			},
+			wantStatus:      http.StatusInternalServerError,
+			wantType:        "error",
+			wantErrorType:   "server_error",
+			rejectSecretSub: "malformed-ws-secret",
+		},
+		{
+			name: "nil error message defaults safely",
+			errMsg: func() *interfaces.ErrorMessage {
+				return nil
+			},
+			wantStatus:    http.StatusInternalServerError,
+			wantType:      "error",
+			wantErrorType: "server_error",
+		},
+		{
+			name: "invalid status normalized",
+			errMsg: func() *interfaces.ErrorMessage {
+				return &interfaces.ErrorMessage{
+					StatusCode: http.StatusOK,
+					Error:      errors.New("bad status"),
+				}
+			},
+			wantStatus:     http.StatusInternalServerError,
+			wantType:       "error",
+			wantErrorType:  "server_error",
+			wantMessageSub: "bad status",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			payload, err := buildResponsesWebsocketErrorPayload(tc.errMsg())
+			if err != nil {
+				t.Fatalf("buildResponsesWebsocketErrorPayload: %v", err)
+			}
+			if got := gjson.GetBytes(payload, "type").String(); got != tc.wantType {
+				t.Fatalf("type = %q, want %q: %s", got, tc.wantType, payload)
+			}
+			if got := int(gjson.GetBytes(payload, "status").Int()); got != tc.wantStatus {
+				t.Fatalf("status = %d, want %d: %s", got, tc.wantStatus, payload)
+			}
+			if tc.wantErrorType != "" {
+				if got := gjson.GetBytes(payload, "error.type").String(); got != tc.wantErrorType {
+					t.Fatalf("error.type = %q, want %q: %s", got, tc.wantErrorType, payload)
+				}
+			}
+			if got := gjson.GetBytes(payload, "error.code").String(); got != tc.wantCode {
+				t.Fatalf("error.code = %q, want %q: %s", got, tc.wantCode, payload)
+			}
+			if tc.rejectSecretSub != "" && strings.Contains(string(payload), tc.rejectSecretSub) {
+				t.Fatalf("raw secret echoed: %s", payload)
+			}
+			if tc.wantMessageSub != "" {
+				message := gjson.GetBytes(payload, "error.message").String()
+				if !strings.Contains(message, tc.wantMessageSub) {
+					t.Fatalf("error.message = %q, want substring %q: %s", message, tc.wantMessageSub, payload)
+				}
+			}
+			if len(payload) > 4096 {
+				t.Fatalf("error payload unbounded: len=%d", len(payload))
+			}
+		})
+	}
+}
+
+func TestResponsesWebsocketRebuildsInBandErrorPayload(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	serverErrCh := make(chan error, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := responsesWebsocketUpgrader.Upgrade(w, r, nil)
+		if err != nil {
+			serverErrCh <- err
+			return
+		}
+		defer func() { _ = conn.Close() }()
+
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = r
+		data := make(chan []byte, 1)
+		errCh := make(chan *interfaces.ErrorMessage)
+		data <- []byte(`{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"cyber_policy","message":"blocked"}}`)
+		close(data)
+		close(errCh)
+
+		_, _, _, _, errForward := (*OpenAIResponsesAPIHandler)(nil).forwardResponsesWebsocket(
+			ctx,
+			newResponsesWebsocketWriter(conn),
+			func(...interface{}) {},
+			data,
+			errCh,
+			nil,
+			"session-1",
+		)
+		if errForward != nil && !errors.Is(errForward, websocket.ErrCloseSent) {
+			serverErrCh <- errForward
+			return
+		}
+		serverErrCh <- nil
+	}))
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial websocket: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	_, payload, errRead := conn.ReadMessage()
+	if errRead != nil {
+		t.Fatalf("read websocket message: %v", errRead)
+	}
+	if got := gjson.GetBytes(payload, "type").String(); got != "error" {
+		t.Fatalf("type = %q, want error: %s", got, payload)
+	}
+	if got := gjson.GetBytes(payload, "error.code").String(); got != "cyber_policy" {
+		t.Fatalf("error.code = %q, want cyber_policy: %s", got, payload)
+	}
+	if errServer := <-serverErrCh; errServer != nil {
+		t.Fatalf("server error: %v", errServer)
+	}
+}
+
 func TestResponsesWebsocketTerminalErrorWrittenOnceAcrossForwardAndDisconnect(t *testing.T) {
 	serverErrCh := make(chan error, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -3190,7 +3350,7 @@ func TestResponsesWebsocketTerminalErrorWrittenOnceAcrossForwardAndDisconnect(t 
 		go func() {
 			defer wg.Done()
 			<-start
-			payload, _, errWrite := writeResponsesWebsocketTerminalError(writer, nil, errMsg, nil)
+			payload, _, errWrite := writeResponsesWebsocketTerminalError(writer, nil, errMsg)
 			if !errors.Is(errWrite, websocket.ErrCloseSent) || gjson.GetBytes(payload, "error.code").String() != "cyber_policy" {
 				resultCh <- fmt.Errorf("err-channel terminal write failed: err=%v payload=%s", errWrite, payload)
 			}
@@ -3198,10 +3358,9 @@ func TestResponsesWebsocketTerminalErrorWrittenOnceAcrossForwardAndDisconnect(t 
 		go func() {
 			defer wg.Done()
 			<-start
-			payload := []byte(`{"type":"error","status":400,"error":{"type":"invalid_request","code":"cyber_policy","message":"blocked"}}`)
-			writtenPayload, _, errWrite := writeResponsesWebsocketTerminalError(writer, nil, errMsg, payload)
+			writtenPayload, _, errWrite := writeResponsesWebsocketTerminalError(writer, nil, errMsg)
 			if !errors.Is(errWrite, websocket.ErrCloseSent) || gjson.GetBytes(writtenPayload, "error.code").String() != "cyber_policy" {
-				resultCh <- fmt.Errorf("payload terminal write failed: err=%v payload=%s", errWrite, writtenPayload)
+				resultCh <- fmt.Errorf("terminal write failed: err=%v payload=%s", errWrite, writtenPayload)
 			}
 		}()
 		go func() {
@@ -5799,5 +5958,59 @@ func TestNormalizeSubsequentRequestAssistantInputTriggersTranscriptReplacement(t
 	}
 	if input[0].Get("id").String() != "msg-3" {
 		t.Fatalf("input[0].id = %q, want %q", input[0].Get("id").String(), "msg-3")
+	}
+}
+
+func TestBuildResponsesWebsocketErrorPayload_TopLevelErrorFields(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	errMsg := &interfaces.ErrorMessage{
+		StatusCode: http.StatusBadRequest,
+		Error:      errors.New(`{"type":"error","code":"context_length_exceeded","message":"prompt exceeds token limit","param":"max_tokens","secret_param":"leaked-token"}`),
+	}
+	payload, err := buildResponsesWebsocketErrorPayload(errMsg)
+	if err != nil {
+		t.Fatalf("buildResponsesWebsocketErrorPayload: %v", err)
+	}
+	if got := gjson.GetBytes(payload, "type").String(); got != wsEventTypeError {
+		t.Fatalf("type = %q, want %q", got, wsEventTypeError)
+	}
+	if status := int(gjson.GetBytes(payload, "status").Int()); status != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d", status, http.StatusBadRequest)
+	}
+	if got := gjson.GetBytes(payload, "error.type").String(); got != "error" {
+		t.Fatalf("error.type = %q, want error", got)
+	}
+	if got := gjson.GetBytes(payload, "error.code").String(); got != "context_length_exceeded" {
+		t.Fatalf("error.code = %q, want context_length_exceeded", got)
+	}
+	if got := gjson.GetBytes(payload, "error.message").String(); got != "prompt exceeds token limit" {
+		t.Fatalf("error.message = %q, want 'prompt exceeds token limit'", got)
+	}
+	if got := gjson.GetBytes(payload, "error.param").String(); got != "max_tokens" {
+		t.Fatalf("error.param = %q, want max_tokens", got)
+	}
+	if strings.Contains(string(payload), "leaked-token") {
+		t.Fatalf("leaked secret from top-level error: %s", payload)
+	}
+
+	nestedErrMsg := &interfaces.ErrorMessage{
+		StatusCode: http.StatusBadRequest,
+		Error:      errors.New(`{"error":{"type":"invalid_request_error","code":"rate_limit_exceeded","message":"too many requests","param":"rate"}}`),
+	}
+	nestedPayload, err := buildResponsesWebsocketErrorPayload(nestedErrMsg)
+	if err != nil {
+		t.Fatalf("buildResponsesWebsocketErrorPayload(nested): %v", err)
+	}
+	if got := gjson.GetBytes(nestedPayload, "error.type").String(); got != "invalid_request_error" {
+		t.Fatalf("nested error.type = %q, want invalid_request_error", got)
+	}
+	if got := gjson.GetBytes(nestedPayload, "error.code").String(); got != "rate_limit_exceeded" {
+		t.Fatalf("nested error.code = %q, want rate_limit_exceeded", got)
+	}
+	if got := gjson.GetBytes(nestedPayload, "error.message").String(); got != "too many requests" {
+		t.Fatalf("nested error.message = %q, want 'too many requests'", got)
+	}
+	if got := gjson.GetBytes(nestedPayload, "error.param").String(); got != "rate" {
+		t.Fatalf("nested error.param = %q, want rate", got)
 	}
 }

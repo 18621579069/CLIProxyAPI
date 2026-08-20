@@ -48,12 +48,35 @@ type xaiWebsocketIDStateStore struct {
 }
 
 type xaiWebsocketIDState struct {
-	requestMu                        sync.Mutex
+	requestMuInit                    sync.Once
+	requestSem                       chan struct{}
 	mu                               sync.Mutex
 	downstreamToUpstream             map[string]string
 	sequence                         int
 	transcriptInput                  []json.RawMessage
 	replayCompactedTranscriptOnReset bool
+}
+
+func (s *xaiWebsocketIDState) initRequestSem() {
+	s.requestMuInit.Do(func() {
+		s.requestSem = make(chan struct{}, 1)
+		s.requestSem <- struct{}{}
+	})
+}
+
+func (s *xaiWebsocketIDState) lockRequest(ctx context.Context) error {
+	s.initRequestSem()
+	select {
+	case <-s.requestSem:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *xaiWebsocketIDState) unlockRequest() {
+	s.initRequestSem()
+	s.requestSem <- struct{}{}
 }
 
 type xaiWebsocketRequestIDMapper struct {
@@ -439,12 +462,14 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 	stateRequestLocked := false
 	stateRequestLockTransferred := false
 	if executionSessionID == "" && state != nil {
-		state.requestMu.Lock()
+		if err := state.lockRequest(ctx); err != nil {
+			return nil, err
+		}
 		stateRequestLocked = true
 	}
 	defer func() {
 		if stateRequestLocked && !stateRequestLockTransferred {
-			state.requestMu.Unlock()
+			state.unlockRequest()
 		}
 	}()
 	if xaiInputHasItemType(req.Payload, "compaction_trigger") {
@@ -454,8 +479,10 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 		if executionSessionID != "" {
 			sess := e.getOrCreateSession(executionSessionID)
 			if sess != nil {
-				sess.reqMu.Lock()
-				defer sess.reqMu.Unlock()
+				if err := sess.lockRequest(ctx); err != nil {
+					return nil, err
+				}
+				defer sess.unlockRequest()
 			}
 		}
 		idMapper := newXAIWebsocketRequestIDMapper(e.idStore, stateSessionID, req.Payload)
@@ -495,7 +522,9 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 	if executionSessionID != "" {
 		sess = e.getOrCreateSession(executionSessionID)
 		if sess != nil {
-			sess.reqMu.Lock()
+			if err := sess.lockRequest(ctx); err != nil {
+				return nil, err
+			}
 		}
 	}
 	idMapper := newXAIWebsocketRequestIDMapper(e.idStore, stateSessionID, req.Payload)
@@ -536,7 +565,7 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 		conn, closer = existingWebsocketSessionConn(sess, authID, wsURL)
 		if conn == nil {
 			if sess != nil {
-				sess.reqMu.Unlock()
+				sess.unlockRequest()
 			}
 			return nil, cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError()
 		}
@@ -554,19 +583,19 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 		}
 		if respHS != nil && respHS.StatusCode > 0 {
 			if sess != nil {
-				sess.reqMu.Unlock()
+				sess.unlockRequest()
 			}
 			return nil, xaiStatusErr(respHS.StatusCode, bodyErr)
 		}
 		helps.RecordAPIWebsocketError(ctx, e.cfg, "dial", errDial)
 		if sess != nil {
-			sess.reqMu.Unlock()
+			sess.unlockRequest()
 		}
 		return nil, errDial
 	}
 	if errBind := sess.bindExecutionLifecycle(opts, conn, closer, req.Model); errBind != nil {
 		if sess != nil {
-			sess.reqMu.Unlock()
+			sess.unlockRequest()
 		}
 		closeWebsocketAfterBindFailure(sess, conn, closer)
 		return nil, errBind
@@ -590,7 +619,7 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 			if cliproxyexecutor.RequiredUpstreamWebsocket(ctx) {
 				e.invalidateUpstreamConnWithoutDisconnectNotify(sess, conn, "send_error", errSend)
 				sess.clearActive(conn, readCh)
-				sess.reqMu.Unlock()
+				sess.unlockRequest()
 				if !shouldRetryXAIWebsocketSend(errSend) {
 					return nil, errSend
 				}
@@ -599,7 +628,7 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 			e.invalidateUpstreamConn(sess, conn, "send_error", errSend)
 			if !shouldRetryXAIWebsocketSend(errSend) {
 				sess.clearActive(conn, readCh)
-				sess.reqMu.Unlock()
+				sess.unlockRequest()
 				return nil, errSend
 			}
 			connRetry, closerRetry, respHSRetry, errDialRetry := e.ensureUpstreamConn(ctx, auth, sess, authID, wsURL, wsHeaders)
@@ -608,7 +637,7 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 				closeHTTPResponseBody(respHSRetry, "xai websockets executor: close handshake response body error")
 				helps.RecordAPIWebsocketError(ctx, e.cfg, "dial_retry", errDialRetry)
 				sess.clearActive(conn, readCh)
-				sess.reqMu.Unlock()
+				sess.unlockRequest()
 				if respHSRetry != nil && respHSRetry.StatusCode > 0 {
 					return nil, xaiStatusErr(respHSRetry.StatusCode, bodyErrRetry)
 				}
@@ -619,7 +648,7 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 			closer = closerRetry
 			if errBind := sess.bindExecutionLifecycle(opts, conn, closer, req.Model); errBind != nil {
 				clearRetryActiveState(sess, previousConn, previousReadCh)
-				sess.reqMu.Unlock()
+				sess.unlockRequest()
 				closeWebsocketAfterBindFailure(sess, conn, closer)
 				return nil, errBind
 			}
@@ -644,7 +673,7 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 				helps.RecordAPIWebsocketError(ctx, e.cfg, "send_retry", errSendRetry)
 				e.invalidateUpstreamConn(sess, connRetry, "send_error", errSendRetry)
 				sess.clearActive(conn, readCh)
-				sess.reqMu.Unlock()
+				sess.unlockRequest()
 				return nil, errSendRetry
 			}
 			wsReqBody = wsReqBodyRetry
@@ -663,7 +692,7 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 	}
 	go func() {
 		if stateRequestLocked {
-			defer state.requestMu.Unlock()
+			defer state.unlockRequest()
 		}
 		terminateReason := "completed"
 		var terminateErr error
@@ -672,7 +701,7 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 		defer func() {
 			if sess != nil {
 				sess.clearActive(conn, readCh)
-				sess.reqMu.Unlock()
+				sess.unlockRequest()
 				return
 			}
 			logXAIWebsocketDisconnected(executionSessionID, authID, wsURL, terminateReason, terminateErr)
@@ -765,7 +794,7 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 					continue
 				}
 				eventType := gjson.GetBytes(payload, "type").String()
-				isTerminalEvent := eventType == "response.completed" || eventType == "response.done" || eventType == "error"
+				isTerminalEvent := eventType == "response.completed" || eventType == "response.done" || eventType == "response.failed" || eventType == "response.incomplete" || eventType == "error"
 				warmupCompletedPayload := []byte(nil)
 				switch eventType {
 				case "response.created":
@@ -852,7 +881,7 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 					}
 					return
 				}
-				if eventType == "response.completed" || eventType == "response.done" {
+				if eventType == "response.completed" || eventType == "response.done" || eventType == "response.failed" || eventType == "response.incomplete" || eventType == "error" {
 					return
 				}
 			}
@@ -992,7 +1021,16 @@ func parseXAIWebsocketError(payload []byte) (error, bool) {
 		}
 		return wsErr, true
 	}
-	if len(payload) == 0 || !gjson.GetBytes(payload, "error").Exists() {
+	if len(payload) == 0 {
+		return nil, false
+	}
+	typeStr := strings.TrimSpace(gjson.GetBytes(payload, "type").String())
+	errNode := gjson.GetBytes(payload, "error")
+	if !errNode.Exists() && gjson.GetBytes(payload, "response.error").Exists() {
+		errNode = gjson.GetBytes(payload, "response.error")
+	}
+	responseStatus := strings.TrimSpace(gjson.GetBytes(payload, "response.status").String())
+	if !errNode.Exists() && typeStr != "error" && typeStr != "response.failed" && responseStatus != "failed" {
 		return nil, false
 	}
 	status := int(gjson.GetBytes(payload, "status").Int())
@@ -1000,29 +1038,58 @@ func parseXAIWebsocketError(payload []byte) (error, bool) {
 		status = int(gjson.GetBytes(payload, "status_code").Int())
 	}
 	if status <= 0 {
+		status = int(gjson.GetBytes(payload, "response.status_code").Int())
+	}
+	if status <= 0 {
 		status = xaiBareWebsocketErrorStatus(payload)
 	}
 	out := []byte(`{}`)
 	out, _ = sjson.SetBytes(out, "type", "error")
 	out, _ = sjson.SetBytes(out, "status", status)
-	if errNode := gjson.GetBytes(payload, "error"); errNode.Exists() {
+	if errNode.Exists() {
 		out, _ = sjson.SetRawBytes(out, "error", []byte(errNode.Raw))
 	}
 	return xaiStatusErr(status, out), true
 }
 
 func xaiBareWebsocketErrorStatus(payload []byte) int {
-	for _, path := range []string{"error.code", "error.status", "code"} {
+	for _, path := range []string{"error.code", "error.status", "code", "response.error.code", "response.error.status"} {
 		raw := strings.TrimSpace(gjson.GetBytes(payload, path).String())
 		if raw == "" {
 			continue
 		}
 		status, errAtoi := strconv.Atoi(raw)
-		if errAtoi == nil && status > 0 {
+		if errAtoi == nil && status >= 100 && status <= 599 {
 			return status
+		}
+		switch strings.ToLower(raw) {
+		case "overloaded_error", "overloaded", "unavailable":
+			return http.StatusServiceUnavailable
+		case "rate_limit_error", "rate_limit_exceeded", "insufficient_quota", "quota_exceeded", "resource_exhausted":
+			return http.StatusTooManyRequests
+		case "authentication_error", "invalid_api_key", "unauthorized", "unauthenticated":
+			return http.StatusUnauthorized
+		case "permission_error", "forbidden", "permission_denied":
+			return http.StatusForbidden
+		}
+	}
+	for _, path := range []string{"error.type", "response.error.type"} {
+		raw := strings.TrimSpace(gjson.GetBytes(payload, path).String())
+		switch strings.ToLower(raw) {
+		case "overloaded_error", "overloaded", "unavailable":
+			return http.StatusServiceUnavailable
+		case "rate_limit_error", "rate_limit_exceeded", "insufficient_quota", "quota_exceeded", "resource_exhausted":
+			return http.StatusTooManyRequests
+		case "authentication_error", "invalid_api_key", "unauthorized", "unauthenticated":
+			return http.StatusUnauthorized
+		case "permission_error", "forbidden", "permission_denied":
+			return http.StatusForbidden
 		}
 	}
 	message := strings.TrimSpace(gjson.GetBytes(payload, "error.message").String())
+	if message == "" {
+		message = strings.TrimSpace(gjson.GetBytes(payload, "response.error.message").String())
+	}
 	if strings.Contains(message, `"code":"400"`) || strings.Contains(message, "Request validation error") {
 		return http.StatusBadRequest
 	}
@@ -1075,8 +1142,10 @@ func (e *XAIWebsocketsExecutor) getOrCreateSession(sessionID string) *codexWebso
 	}
 	sess := &codexWebsocketSession{
 		sessionID:            sessionID,
+		reqSem:               make(chan struct{}, 1),
 		upstreamDisconnectCh: make(chan error, 1),
 	}
+	sess.reqSem <- struct{}{}
 	store.sessions[sessionID] = sess
 	return sess
 }

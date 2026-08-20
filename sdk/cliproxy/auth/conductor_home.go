@@ -711,7 +711,7 @@ func (m *Manager) pickNextViaHome(ctx context.Context, model string, opts clipro
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	selection, errSelection := m.pickHomeDispatchSelection(ctx, model, opts)
+	selection, errSelection := m.pickHomeDispatchSelection(ctx, model, withExcludedAuthIDs(opts, tried))
 	if errSelection != nil {
 		return nil, nil, "", errSelection
 	}
@@ -1128,6 +1128,12 @@ func (m *Manager) tryAntigravityCreditsExecute(ctx context.Context, req cliproxy
 				if result.CredentialScope {
 					break
 				}
+				continue
+			}
+			if isEmptyCompletionPayload(resp.Payload) {
+				result.Success = false
+				result.Error = errEmptyCompletion
+				m.recordExecutionResult(creditsCtx, result, c.auth, false)
 				continue
 			}
 			m.MarkResult(creditsCtx, result)
