@@ -192,8 +192,13 @@ func TestEmptyCompletionPredicate(t *testing.T) {
 		},
 		{
 			name:     "tool calls are not empty",
-			payload:  []byte("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"x\"}]},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
+			payload:  []byte("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"x\",\"function\":{\"name\":\"lookup\"}}]},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
 			expected: false,
+		},
+		{
+			name:     "openai sse semantically empty tool_calls id only",
+			payload:  []byte("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"x\"}]},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
+			expected: true,
 		},
 		{
 			name:     "openai json semantically empty tool_calls null",
@@ -2951,23 +2956,55 @@ func TestResponsesEmptyToolCallScaffold(t *testing.T) {
 		}
 	})
 
-	t.Run("scaffold with non-empty id marks meaningful and forwards", func(t *testing.T) {
+	t.Run("scaffold with non-empty id does not mark meaningful and allows bootstrap error failover", func(t *testing.T) {
 		var detector StreamBootstrapDetector
-		if !detector.Observe(funcWithID) {
-			t.Fatal("detector.Observe() = false for function_call with id, want true")
+		if detector.Observe(funcWithID) {
+			t.Fatal("detector.Observe() = true for function_call with id, want false")
 		}
-		if !detector.HasMeaningfulOutput() {
-			t.Fatal("detector.HasMeaningfulOutput() = false for function_call with id, want true")
+		if detector.HasMeaningfulOutput() {
+			t.Fatal("detector.HasMeaningfulOutput() = true for function_call with id, want false")
+		}
+
+		errUpstream := errors.New("upstream failed immediately after function_call id scaffold")
+		ch := make(chan cliproxyexecutor.StreamChunk, 2)
+		ch <- cliproxyexecutor.StreamChunk{Payload: funcWithID}
+		ch <- cliproxyexecutor.StreamChunk{Err: errUpstream}
+		close(ch)
+		buffered, closed, err := readStreamBootstrap(context.Background(), ch)
+		if !errors.Is(err, errUpstream) {
+			t.Fatalf("readStreamBootstrap error = %v, want %v for failover", err, errUpstream)
+		}
+		if len(buffered) != 0 {
+			t.Fatalf("readStreamBootstrap buffered = %d, want 0 on failover error", len(buffered))
+		}
+		if closed {
+			t.Fatal("readStreamBootstrap returned closed = true, want false on error")
 		}
 	})
 
-	t.Run("scaffold with non-empty call_id marks meaningful and forwards", func(t *testing.T) {
+	t.Run("scaffold with non-empty call_id does not mark meaningful and allows bootstrap error failover", func(t *testing.T) {
 		var detector StreamBootstrapDetector
-		if !detector.Observe(funcWithCallID) {
-			t.Fatal("detector.Observe() = false for function_call with call_id, want true")
+		if detector.Observe(funcWithCallID) {
+			t.Fatal("detector.Observe() = true for function_call with call_id, want false")
 		}
-		if !detector.HasMeaningfulOutput() {
-			t.Fatal("detector.HasMeaningfulOutput() = false for function_call with call_id, want true")
+		if detector.HasMeaningfulOutput() {
+			t.Fatal("detector.HasMeaningfulOutput() = true for function_call with call_id, want false")
+		}
+
+		errUpstream := errors.New("upstream failed immediately after function_call call_id scaffold")
+		ch := make(chan cliproxyexecutor.StreamChunk, 2)
+		ch <- cliproxyexecutor.StreamChunk{Payload: funcWithCallID}
+		ch <- cliproxyexecutor.StreamChunk{Err: errUpstream}
+		close(ch)
+		buffered, closed, err := readStreamBootstrap(context.Background(), ch)
+		if !errors.Is(err, errUpstream) {
+			t.Fatalf("readStreamBootstrap error = %v, want %v for failover", err, errUpstream)
+		}
+		if len(buffered) != 0 {
+			t.Fatalf("readStreamBootstrap buffered = %d, want 0 on failover error", len(buffered))
+		}
+		if closed {
+			t.Fatal("readStreamBootstrap returned closed = true, want false on error")
 		}
 	})
 
@@ -3043,6 +3080,122 @@ func TestResponsesEmptyToolCallScaffold(t *testing.T) {
 		}
 		if !detector.HasMeaningfulOutput() {
 			t.Fatal("detector.HasMeaningfulOutput() = false for valid output_item.done function_call, want true")
+		}
+	})
+}
+
+func TestOpenAIToolCallBootstrapLateNameAndEmptyArgs(t *testing.T) {
+	idOnlyDelta := []byte("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_123\",\"index\":0,\"type\":\"function\"}]}}]}\n\n")
+	nameDelta := []byte("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"get_weather\"}}]}}]}\n\n")
+	nameEmptyArgsDelta := []byte("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_456\",\"index\":0,\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"arguments\":\"{}\"}}]}}]}\n\n")
+
+	t.Run("id-only delta does not forward and allows failover", func(t *testing.T) {
+		var detector StreamBootstrapDetector
+		if detector.Observe(idOnlyDelta) {
+			t.Fatal("detector.Observe() = true for id-only tool_calls delta, want false")
+		}
+		if detector.HasMeaningfulOutput() {
+			t.Fatal("detector.HasMeaningfulOutput() = true for id-only tool_calls delta, want false")
+		}
+
+		errUpstream := errors.New("upstream failed after id-only delta")
+		ch := make(chan cliproxyexecutor.StreamChunk, 2)
+		ch <- cliproxyexecutor.StreamChunk{Payload: idOnlyDelta}
+		ch <- cliproxyexecutor.StreamChunk{Err: errUpstream}
+		close(ch)
+		buffered, closed, err := readStreamBootstrap(context.Background(), ch)
+		if !errors.Is(err, errUpstream) {
+			t.Fatalf("readStreamBootstrap error = %v, want %v", err, errUpstream)
+		}
+		if len(buffered) != 0 {
+			t.Fatalf("readStreamBootstrap buffered = %d, want 0 on failover error", len(buffered))
+		}
+		if closed {
+			t.Fatal("readStreamBootstrap returned closed = true, want false")
+		}
+	})
+
+	t.Run("delta that later supplies the name marks meaningful and forwards", func(t *testing.T) {
+		var detector StreamBootstrapDetector
+		if detector.Observe(idOnlyDelta) {
+			t.Fatal("detector.Observe(idOnlyDelta) = true, want false")
+		}
+		if detector.HasMeaningfulOutput() {
+			t.Fatal("detector.HasMeaningfulOutput() = true before name, want false")
+		}
+		if !detector.Observe(nameDelta) {
+			t.Fatal("detector.Observe(nameDelta) = false, want true")
+		}
+		if !detector.HasMeaningfulOutput() {
+			t.Fatal("detector.HasMeaningfulOutput() = false after name arrives, want true")
+		}
+	})
+
+	t.Run("name with empty-object arguments is meaningful and forwards", func(t *testing.T) {
+		var detector StreamBootstrapDetector
+		if !detector.Observe(nameEmptyArgsDelta) {
+			t.Fatal("detector.Observe(nameEmptyArgsDelta) = false, want true")
+		}
+		if !detector.HasMeaningfulOutput() {
+			t.Fatal("detector.HasMeaningfulOutput() = false, want true")
+		}
+	})
+}
+
+func TestResponsesCallItemLateNameAndEmptyArgs(t *testing.T) {
+	idOnlyItem := []byte("event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_123\",\"call_id\":\"call_123\",\"type\":\"function_call\",\"status\":\"in_progress\",\"arguments\":\"\",\"name\":\"\"}}\n\n")
+	nameLaterItem := []byte("event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_123\",\"call_id\":\"call_123\",\"type\":\"function_call\",\"status\":\"in_progress\",\"name\":\"get_weather\"}}\n\n")
+	nameEmptyArgsItem := []byte("event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_456\",\"call_id\":\"call_456\",\"type\":\"function_call\",\"status\":\"in_progress\",\"name\":\"get_time\",\"arguments\":\"{}\"}}\n\n")
+
+	t.Run("responses id and call_id only item does not forward and allows failover", func(t *testing.T) {
+		var detector StreamBootstrapDetector
+		if detector.Observe(idOnlyItem) {
+			t.Fatal("detector.Observe() = true for id-only responses item, want false")
+		}
+		if detector.HasMeaningfulOutput() {
+			t.Fatal("detector.HasMeaningfulOutput() = true for id-only responses item, want false")
+		}
+
+		errUpstream := errors.New("upstream failed after id-only responses item")
+		ch := make(chan cliproxyexecutor.StreamChunk, 2)
+		ch <- cliproxyexecutor.StreamChunk{Payload: idOnlyItem}
+		ch <- cliproxyexecutor.StreamChunk{Err: errUpstream}
+		close(ch)
+		buffered, closed, err := readStreamBootstrap(context.Background(), ch)
+		if !errors.Is(err, errUpstream) {
+			t.Fatalf("readStreamBootstrap error = %v, want %v", err, errUpstream)
+		}
+		if len(buffered) != 0 {
+			t.Fatalf("readStreamBootstrap buffered = %d, want 0 on failover error", len(buffered))
+		}
+		if closed {
+			t.Fatal("readStreamBootstrap returned closed = true, want false")
+		}
+	})
+
+	t.Run("responses item that later supplies name marks meaningful and forwards", func(t *testing.T) {
+		var detector StreamBootstrapDetector
+		if detector.Observe(idOnlyItem) {
+			t.Fatal("detector.Observe(idOnlyItem) = true, want false")
+		}
+		if detector.HasMeaningfulOutput() {
+			t.Fatal("detector.HasMeaningfulOutput() = true before name, want false")
+		}
+		if !detector.Observe(nameLaterItem) {
+			t.Fatal("detector.Observe(nameLaterItem) = false, want true")
+		}
+		if !detector.HasMeaningfulOutput() {
+			t.Fatal("detector.HasMeaningfulOutput() = false after name arrives, want true")
+		}
+	})
+
+	t.Run("responses item with name and empty-object arguments is meaningful and forwards", func(t *testing.T) {
+		var detector StreamBootstrapDetector
+		if !detector.Observe(nameEmptyArgsItem) {
+			t.Fatal("detector.Observe(nameEmptyArgsItem) = false, want true")
+		}
+		if !detector.HasMeaningfulOutput() {
+			t.Fatal("detector.HasMeaningfulOutput() = false, want true")
 		}
 	})
 }
