@@ -1819,10 +1819,15 @@ func (d *streamPayloadErrorDetector) Observe(chunk []byte) *Error {
 	trimmed := bytes.TrimSpace(d.pending)
 	if len(trimmed) > 0 && !isSSEPrefix(trimmed) && !couldBeSSEPrefix(trimmed) {
 		if classifyJSONBuffer(trimmed) == jsonBufComplete {
-			if err := evalProviderError(trimmed, ""); err != nil {
-				d.err = err
+			if values, err := decodeJSONValues(trimmed); err == nil {
+				for _, v := range values {
+					if streamErr := evalProviderError(v, ""); streamErr != nil {
+						d.err = streamErr
+						d.pending = d.pending[:0]
+						return d.err
+					}
+				}
 				d.pending = d.pending[:0]
-				return d.err
 			}
 		}
 	}
@@ -1844,7 +1849,14 @@ func (d *streamPayloadErrorDetector) processLine(line []byte) {
 		d.dataLines = append(d.dataLines, line)
 	default:
 		if classify := classifyJSONBuffer(line); classify == jsonBufComplete {
-			if err := evalProviderError(line, ""); err != nil {
+			if values, err := decodeJSONValues(line); err == nil {
+				for _, v := range values {
+					if err := evalProviderError(v, ""); err != nil {
+						d.err = err
+						return
+					}
+				}
+			} else if err := evalProviderError(line, ""); err != nil {
 				d.err = err
 			}
 		}
@@ -1878,7 +1890,18 @@ func (d *streamPayloadErrorDetector) Finish() *Error {
 		trimmed := bytes.TrimSpace(d.pending)
 		d.pending = d.pending[:0]
 		if len(trimmed) > 0 {
-			d.processLine(trimmed)
+			if !isSSEPrefix(trimmed) && !couldBeSSEPrefix(trimmed) && classifyJSONBuffer(trimmed) == jsonBufComplete {
+				if values, err := decodeJSONValues(trimmed); err == nil {
+					for _, v := range values {
+						if err := evalProviderError(v, ""); err != nil {
+							d.err = err
+							return d.err
+						}
+					}
+				}
+			} else {
+				d.processLine(trimmed)
+			}
 		}
 	}
 	d.flushData()

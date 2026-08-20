@@ -1928,6 +1928,50 @@ func TestStreamSplitSSEEventAndDataAcrossChunksDetectsError(t *testing.T) {
 	_ = ids
 }
 
+func TestStreamRawJSONWithoutNewlinesThenErrorDetectsFailure(t *testing.T) {
+	midStreamPayload := [][]byte{
+		[]byte(`{"choices":[{"delta":{"content":"valid prefix content"}}]}`),
+		[]byte(`{"error":{"code":"rate_limit_exceeded","message":"Rate limit reached"}}`),
+	}
+	executor := &emptyCompletionTestExecutor{
+		streamPayloads:       map[string][][]byte{},
+		streamCalls:          map[string]int{},
+		contentStreamPayload: midStreamPayload,
+	}
+	manager, ids, model, capture := newEmptyCompletionTestManager(t, executor)
+
+	stream, err := manager.ExecuteStream(context.Background(), []string{"claude"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
+	if err != nil {
+		t.Fatalf("ExecuteStream() unexpected error = %v", err)
+	}
+	if stream == nil {
+		t.Fatal("ExecuteStream() returned nil stream")
+	}
+
+	for range stream.Chunks {
+	}
+
+	results := capture.Results()
+	if len(results) == 0 {
+		t.Fatal("expected execution results, got 0")
+	}
+	for _, res := range results {
+		if res.Success {
+			t.Fatalf("recorded execution result with Success = true for raw JSON error: %+v", res)
+		}
+	}
+
+	auth, ok := manager.GetByID(executor.firstStream)
+	if !ok || auth == nil {
+		t.Fatalf("auth %q not found", executor.firstStream)
+	}
+	if !auth.Unavailable && auth.NextRetryAfter.IsZero() && !auth.Quota.Exceeded {
+		t.Fatalf("auth %q was not marked unavailable or in cooldown after raw JSON error", executor.firstStream)
+	}
+
+	_ = ids
+}
+
 func TestStreamBootstrapDetectorCodexHandshakeMetadataThenError(t *testing.T) {
 	rateLimitsFrame := []byte("data: {\"type\":\"codex.rate_limits\",\"rate_limits\":{\"requests_remaining\":100}}\n\n")
 	metadataFrame := []byte("data: {\"type\":\"codex.response.metadata\",\"session_id\":\"sess_123\"}\n\n")
