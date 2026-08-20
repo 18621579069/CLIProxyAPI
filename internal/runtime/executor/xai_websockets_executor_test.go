@@ -1672,6 +1672,66 @@ func TestParseXAIWebsocketResponseFailedNestedError(t *testing.T) {
 	}
 }
 
+func TestParseXAIWebsocketErrorStatusCodes(t *testing.T) {
+	tests := []struct {
+		name       string
+		payload    []byte
+		wantStatus int
+	}{
+		{
+			name:       "nested grpc resource exhausted with non-http code 8",
+			payload:    []byte(`{"type":"response.failed","response":{"status":"failed","error":{"code":8,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded"}}}`),
+			wantStatus: http.StatusTooManyRequests,
+		},
+		{
+			name:       "nested non-http numeric code 8 without symbolic sibling falls through to 500",
+			payload:    []byte(`{"type":"response.failed","response":{"status":"failed","error":{"code":8,"message":"Generic error"}}}`),
+			wantStatus: http.StatusInternalServerError,
+		},
+		{
+			name:       "genuine numeric http status code 429 preserved",
+			payload:    []byte(`{"type":"error","error":{"code":"429","message":"Too Many Requests"}}`),
+			wantStatus: http.StatusTooManyRequests,
+		},
+		{
+			name:       "symbolic grpc permission denied in error.status",
+			payload:    []byte(`{"type":"error","error":{"status":"PERMISSION_DENIED","message":"Forbidden"}}`),
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "symbolic grpc unauthenticated in error.status",
+			payload:    []byte(`{"type":"error","error":{"status":"UNAUTHENTICATED","message":"Unauthenticated"}}`),
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name:       "symbolic grpc unavailable in error.status",
+			payload:    []byte(`{"type":"error","error":{"status":"UNAVAILABLE","message":"Unavailable"}}`),
+			wantStatus: http.StatusServiceUnavailable,
+		},
+		{
+			name:       "symbolic grpc resource exhausted in response.error.type",
+			payload:    []byte(`{"type":"response.failed","response":{"status":"failed","error":{"type":"RESOURCE_EXHAUSTED","message":"Quota exceeded"}}}`),
+			wantStatus: http.StatusTooManyRequests,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err, ok := parseXAIWebsocketError(tt.payload)
+			if !ok {
+				t.Fatalf("expected payload to be recognized as xAI websocket error: %s", tt.payload)
+			}
+			statusErr, okStatus := err.(interface{ StatusCode() int })
+			if !okStatus {
+				t.Fatalf("expected error implementing StatusCode(), got %#v", err)
+			}
+			if got := statusErr.StatusCode(); got != tt.wantStatus {
+				t.Fatalf("StatusCode() = %d, want %d; payload = %s", got, tt.wantStatus, tt.payload)
+			}
+		})
+	}
+}
+
 func TestXAIWebsocketsExecuteStreamStopsOnBareErrorPayload(t *testing.T) {
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	releaseServer := make(chan struct{})

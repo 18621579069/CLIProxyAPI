@@ -1059,30 +1059,30 @@ func xaiBareWebsocketErrorStatus(payload []byte) int {
 			continue
 		}
 		status, errAtoi := strconv.Atoi(raw)
-		if errAtoi == nil && status > 0 {
+		if errAtoi == nil && status >= 100 && status <= 599 {
 			return status
 		}
 		switch strings.ToLower(raw) {
-		case "overloaded_error", "overloaded":
+		case "overloaded_error", "overloaded", "unavailable":
 			return http.StatusServiceUnavailable
-		case "rate_limit_error", "rate_limit_exceeded", "insufficient_quota", "quota_exceeded":
+		case "rate_limit_error", "rate_limit_exceeded", "insufficient_quota", "quota_exceeded", "resource_exhausted":
 			return http.StatusTooManyRequests
-		case "authentication_error", "invalid_api_key", "unauthorized":
+		case "authentication_error", "invalid_api_key", "unauthorized", "unauthenticated":
 			return http.StatusUnauthorized
-		case "permission_error", "forbidden":
+		case "permission_error", "forbidden", "permission_denied":
 			return http.StatusForbidden
 		}
 	}
 	for _, path := range []string{"error.type", "response.error.type"} {
 		raw := strings.TrimSpace(gjson.GetBytes(payload, path).String())
 		switch strings.ToLower(raw) {
-		case "overloaded_error", "overloaded":
+		case "overloaded_error", "overloaded", "unavailable":
 			return http.StatusServiceUnavailable
-		case "rate_limit_error", "rate_limit_exceeded", "insufficient_quota", "quota_exceeded":
+		case "rate_limit_error", "rate_limit_exceeded", "insufficient_quota", "quota_exceeded", "resource_exhausted":
 			return http.StatusTooManyRequests
-		case "authentication_error", "invalid_api_key", "unauthorized":
+		case "authentication_error", "invalid_api_key", "unauthorized", "unauthenticated":
 			return http.StatusUnauthorized
-		case "permission_error", "forbidden":
+		case "permission_error", "forbidden", "permission_denied":
 			return http.StatusForbidden
 		}
 	}
