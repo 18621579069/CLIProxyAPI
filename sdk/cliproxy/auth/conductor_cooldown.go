@@ -123,6 +123,19 @@ func recoverableFailureRetryAfter(now time.Time, disableCooling bool) time.Time 
 	return nextTransientErrorRetryAfter(now)
 }
 
+func laterTime(a, b time.Time) time.Time {
+	if a.IsZero() {
+		return b
+	}
+	if b.IsZero() {
+		return a
+	}
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
 // SetConfig updates the runtime config snapshot used by request-time helpers.
 // Callers should provide the latest config on reload so per-credential alias mapping stays in sync.
 func (m *Manager) SetConfig(cfg *internalconfig.Config) {
@@ -818,34 +831,40 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 							state.NextRetryAfter = time.Time{}
 						} else {
 							next := now.Add(30 * time.Minute)
-							state.NextRetryAfter = next
-							state.Quota = QuotaState{
-								Exceeded:      true,
-								Reason:        "credential_quota",
-								NextRecoverAt: next,
+							state.NextRetryAfter = laterTime(state.NextRetryAfter, next)
+							if !(state.Quota.Exceeded && state.Quota.NextRecoverAt.After(next)) {
+								state.Quota = QuotaState{
+									Exceeded:      true,
+									Reason:        "credential_quota",
+									NextRecoverAt: next,
+								}
 							}
 							for _, otherState := range auth.ModelStates {
 								if otherState != nil && otherState != state {
 									otherState.Unavailable = true
 									otherState.Status = StatusError
 									otherState.StatusMessage = "invalid_api_key"
-									otherState.NextRetryAfter = next
-									otherState.Quota = QuotaState{
-										Exceeded:      true,
-										Reason:        "credential_quota",
-										NextRecoverAt: next,
+									otherState.NextRetryAfter = laterTime(otherState.NextRetryAfter, next)
+									if !(otherState.Quota.Exceeded && otherState.Quota.NextRecoverAt.After(next)) {
+										otherState.Quota = QuotaState{
+											Exceeded:      true,
+											Reason:        "credential_quota",
+											NextRecoverAt: next,
+										}
 									}
 								}
 							}
 							auth.Unavailable = true
 							auth.Status = StatusError
 							auth.StatusMessage = "invalid_api_key"
-							auth.Quota = QuotaState{
-								Exceeded:      true,
-								Reason:        "credential_quota",
-								NextRecoverAt: next,
+							if !(auth.Quota.Exceeded && auth.Quota.NextRecoverAt.After(next)) {
+								auth.Quota = QuotaState{
+									Exceeded:      true,
+									Reason:        "credential_quota",
+									NextRecoverAt: next,
+								}
 							}
-							auth.NextRetryAfter = next
+							auth.NextRetryAfter = laterTime(auth.NextRetryAfter, next)
 							suspendReason = "invalid_api_key"
 							shouldSuspendModel = true
 						}
@@ -2028,22 +2047,26 @@ func applyAuthFailureState(auth *Auth, resultErr *Error, retryAfter *time.Durati
 			auth.NextRetryAfter = time.Time{}
 		} else {
 			next := now.Add(30 * time.Minute)
-			auth.NextRetryAfter = next
-			auth.Quota = QuotaState{
-				Exceeded:      true,
-				Reason:        "credential_quota",
-				NextRecoverAt: next,
+			auth.NextRetryAfter = laterTime(auth.NextRetryAfter, next)
+			if !(auth.Quota.Exceeded && auth.Quota.NextRecoverAt.After(next)) {
+				auth.Quota = QuotaState{
+					Exceeded:      true,
+					Reason:        "credential_quota",
+					NextRecoverAt: next,
+				}
 			}
 			for _, state := range auth.ModelStates {
 				if state != nil {
 					state.Unavailable = true
 					state.Status = StatusError
 					state.StatusMessage = "invalid_api_key"
-					state.NextRetryAfter = next
-					state.Quota = QuotaState{
-						Exceeded:      true,
-						Reason:        "credential_quota",
-						NextRecoverAt: next,
+					state.NextRetryAfter = laterTime(state.NextRetryAfter, next)
+					if !(state.Quota.Exceeded && state.Quota.NextRecoverAt.After(next)) {
+						state.Quota = QuotaState{
+							Exceeded:      true,
+							Reason:        "credential_quota",
+							NextRecoverAt: next,
+						}
 					}
 				}
 			}
