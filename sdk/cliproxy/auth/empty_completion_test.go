@@ -3760,3 +3760,87 @@ func TestGeminiGroundingMetadata(t *testing.T) {
 		}
 	})
 }
+
+func TestClaudeStreamBootstrapStopReasonWithoutMessageStop(t *testing.T) {
+	t.Run("claude stream message_delta with stop_reason end_turn without message_stop is terminal empty", func(t *testing.T) {
+		var detector StreamBootstrapDetector
+		startChunk := []byte("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-3-5-sonnet\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n")
+		emptyDeltaChunk := []byte("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"\"}}\n\n")
+		stopDeltaChunk := []byte("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":0}}\n\n")
+
+		if detector.Observe(startChunk) {
+			t.Fatal("Observe(message_start) = true, want false")
+		}
+		if detector.Observe(emptyDeltaChunk) {
+			t.Fatal("Observe(empty content_block_delta) = true, want false")
+		}
+		if detector.Observe(stopDeltaChunk) {
+			t.Fatal("Observe(message_delta stop_reason:end_turn) = true, want false")
+		}
+		if !detector.IsTerminalEmpty() {
+			t.Fatal("IsTerminalEmpty() = false on message_delta end_turn without message_stop, want true")
+		}
+	})
+
+	t.Run("conductor readStreamBootstrap with claude stop_reason end_turn over open channel classifies empty", func(t *testing.T) {
+		ch := make(chan cliproxyexecutor.StreamChunk, 3)
+		ch <- cliproxyexecutor.StreamChunk{Payload: []byte("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-3-5-sonnet\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n")}
+		ch <- cliproxyexecutor.StreamChunk{Payload: []byte("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"\"}}\n\n")}
+		ch <- cliproxyexecutor.StreamChunk{Payload: []byte("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":0}}\n\n")}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+
+		buffered, terminalEmpty, err := readStreamBootstrap(ctx, ch)
+		if err != nil {
+			t.Fatalf("readStreamBootstrap error = %v, want nil", err)
+		}
+		if !terminalEmpty {
+			t.Fatal("readStreamBootstrap terminalEmpty = false, want true")
+		}
+		if len(buffered) != 3 {
+			t.Fatalf("len(buffered) = %d, want 3", len(buffered))
+		}
+	})
+
+	t.Run("claude stream message_delta with stop_reason tool_use without message_stop is terminal empty", func(t *testing.T) {
+		var detector StreamBootstrapDetector
+		startChunk := []byte("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_2\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-3-5-sonnet\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n")
+		emptyToolChunk := []byte("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"input\":null}}\n\n")
+		stopDeltaChunk := []byte("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":0}}\n\n")
+
+		if detector.Observe(startChunk) {
+			t.Fatal("Observe(message_start) = true, want false")
+		}
+		if detector.Observe(emptyToolChunk) {
+			t.Fatal("Observe(empty tool_use block) = true, want false")
+		}
+		if detector.Observe(stopDeltaChunk) {
+			t.Fatal("Observe(message_delta stop_reason:tool_use) = true, want false")
+		}
+		if !detector.IsTerminalEmpty() {
+			t.Fatal("IsTerminalEmpty() = false on message_delta tool_use without message_stop, want true")
+		}
+	})
+
+	t.Run("conductor readStreamBootstrap with claude stop_reason tool_use over open channel classifies empty", func(t *testing.T) {
+		ch := make(chan cliproxyexecutor.StreamChunk, 3)
+		ch <- cliproxyexecutor.StreamChunk{Payload: []byte("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_2\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-3-5-sonnet\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n")}
+		ch <- cliproxyexecutor.StreamChunk{Payload: []byte("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"input\":null}}\n\n")}
+		ch <- cliproxyexecutor.StreamChunk{Payload: []byte("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":0}}\n\n")}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+
+		buffered, terminalEmpty, err := readStreamBootstrap(ctx, ch)
+		if err != nil {
+			t.Fatalf("readStreamBootstrap error = %v, want nil", err)
+		}
+		if !terminalEmpty {
+			t.Fatal("readStreamBootstrap terminalEmpty = false, want true")
+		}
+		if len(buffered) != 3 {
+			t.Fatalf("len(buffered) = %d, want 3", len(buffered))
+		}
+	})
+}
