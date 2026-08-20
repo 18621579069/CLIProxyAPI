@@ -1595,6 +1595,128 @@ func TestExecuteStreamThinkingThenContentNotRotated(t *testing.T) {
 	}
 }
 
+func TestExecuteStreamInStreamGemini429ErrorRotatesAuth(t *testing.T) {
+	executor := &emptyCompletionTestExecutor{
+		streamPayloads: map[string][][]byte{},
+		streamCalls:    map[string]int{},
+		emptyStreamPayload: [][]byte{
+			[]byte("data: {\"error\":{\"code\":429,\"message\":\"Resource exhausted\",\"status\":\"RESOURCE_EXHAUSTED\"}}\n\n"),
+		},
+		contentStreamPayload: [][]byte{
+			[]byte("data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"gemini response\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"candidatesTokenCount\":5}}\n\n"),
+		},
+	}
+	manager, ids, model, capture := newEmptyCompletionTestManager(t, executor)
+
+	stream, err := manager.ExecuteStream(context.Background(), []string{"claude"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
+	if err != nil {
+		t.Fatalf("ExecuteStream() error = %v", err)
+	}
+	if stream == nil {
+		t.Fatal("ExecuteStream() returned nil stream")
+	}
+	var got strings.Builder
+	for chunk := range stream.Chunks {
+		got.Write(chunk.Payload)
+	}
+	assertRotatesToContent(t, ids, executor.firstStream, got.String(), "gemini response", capture)
+
+	if auth, ok := manager.GetByID(executor.firstStream); ok && auth != nil {
+		if !auth.Unavailable && auth.NextRetryAfter.IsZero() && !auth.Quota.Exceeded {
+			t.Fatalf("auth %q was not marked unavailable or quota exceeded after in-stream 429 error", executor.firstStream)
+		}
+	}
+}
+
+func TestExecuteStreamInStreamClaudeOverloadedErrorRotatesAuth(t *testing.T) {
+	executor := &emptyCompletionTestExecutor{
+		streamPayloads: map[string][][]byte{},
+		streamCalls:    map[string]int{},
+		emptyStreamPayload: [][]byte{
+			[]byte("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n"),
+		},
+		contentStreamPayload: [][]byte{
+			[]byte("data: {\"choices\":[{\"delta\":{\"content\":\"claude response\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
+		},
+	}
+	manager, ids, model, capture := newEmptyCompletionTestManager(t, executor)
+
+	stream, err := manager.ExecuteStream(context.Background(), []string{"claude"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
+	if err != nil {
+		t.Fatalf("ExecuteStream() error = %v", err)
+	}
+	if stream == nil {
+		t.Fatal("ExecuteStream() returned nil stream")
+	}
+	var got strings.Builder
+	for chunk := range stream.Chunks {
+		got.Write(chunk.Payload)
+	}
+	assertRotatesToContent(t, ids, executor.firstStream, got.String(), "claude response", capture)
+}
+
+func TestExecuteStreamInStream400InvalidRequestNotRotated(t *testing.T) {
+	executor := &emptyCompletionTestExecutor{
+		streamPayloads: map[string][][]byte{},
+		streamCalls:    map[string]int{},
+		emptyStreamPayload: [][]byte{
+			[]byte("data: {\"error\":{\"code\":400,\"message\":\"Invalid request prompt\",\"type\":\"invalid_request_error\"}}\n\n"),
+		},
+		contentStreamPayload: [][]byte{
+			[]byte("data: {\"choices\":[{\"delta\":{\"content\":\"should not reach\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
+		},
+	}
+	manager, ids, model, capture := newEmptyCompletionTestManager(t, executor)
+
+	_, err := manager.ExecuteStream(context.Background(), []string{"claude"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
+	if err == nil {
+		t.Fatal("ExecuteStream() want error for 400 invalid request, got nil")
+	}
+
+	other := ids[0]
+	if executor.firstStream == ids[0] {
+		other = ids[1]
+	}
+	if executor.streamCalls[other] > 0 {
+		t.Fatalf("second auth %q was called (%d times), want 0 calls (400 must not rotate)", other, executor.streamCalls[other])
+	}
+	_ = capture
+}
+
+func TestExecuteStreamInStreamUnknownJSONForwardedNotRotated(t *testing.T) {
+	executor := &emptyCompletionTestExecutor{
+		streamPayloads: map[string][][]byte{},
+		streamCalls:    map[string]int{},
+		emptyStreamPayload: [][]byte{
+			[]byte("data: {\"custom_future_protocol_field\":\"forward_me\"}\n\n"),
+			[]byte("data: [DONE]\n\n"),
+		},
+		contentStreamPayload: [][]byte{
+			[]byte("data: {\"choices\":[{\"delta\":{\"content\":\"should not reach\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
+		},
+	}
+	manager, ids, model, _ := newEmptyCompletionTestManager(t, executor)
+
+	stream, err := manager.ExecuteStream(context.Background(), []string{"claude"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
+	if err != nil {
+		t.Fatalf("ExecuteStream() error = %v", err)
+	}
+	var got strings.Builder
+	for chunk := range stream.Chunks {
+		got.Write(chunk.Payload)
+	}
+	if !strings.Contains(got.String(), "custom_future_protocol_field") {
+		t.Fatalf("payload = %q, want unknown JSON forwarded directly", got.String())
+	}
+	other := ids[0]
+	if executor.firstStream == ids[0] {
+		other = ids[1]
+	}
+	if executor.streamCalls[other] > 0 {
+		t.Fatalf("second auth %q was called (%d times), want 0 calls for unknown valid JSON", other, executor.streamCalls[other])
+	}
+}
+
 // assertRotatesToContent verifies that an empty-completion from the first-picked
 // auth rotates to the other auth, which then succeeds with the given content.
 func assertRotatesToContent(t *testing.T, ids []string, emptyFirst, gotPayload, wantSubstr string, capture *resultCaptureHook) {

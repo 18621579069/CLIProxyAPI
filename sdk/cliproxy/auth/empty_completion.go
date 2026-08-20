@@ -8,8 +8,10 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"strconv"
 	"strings"
 
+	"github.com/router-for-me/CLIProxyAPI/v7/internal/clienterror"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/executor"
 )
 
@@ -593,7 +595,9 @@ func (a *emptyCompletionAccum) evalJSON(data []byte) bool {
 	}
 	recognized := false
 	for _, v := range values {
-		if a.evalOpenAI(v) || a.evalClaude(v) || a.evalOpenAIResponse(v) || a.evalGemini(v) {
+		if evalProviderError(v, "") != nil {
+			recognized = true
+		} else if a.evalOpenAI(v) || a.evalClaude(v) || a.evalOpenAIResponse(v) || a.evalGemini(v) {
 			recognized = true
 		} else {
 			a.sawUnknownData = true
@@ -1302,21 +1306,33 @@ func isEmptyCompletionError(err error) bool {
 // streamBootstrapState incrementally evaluates chunks so a metadata-heavy
 // prefix is processed once instead of reparsing the entire prefix per chunk.
 type streamBootstrapState struct {
-	acc       emptyCompletionAccum
-	bytes     int
-	pending   []byte
-	dataLines [][]byte
-	forward   bool
-	sawSSE    bool
-	sawDone   bool
+	acc          emptyCompletionAccum
+	bytes        int
+	pending      []byte
+	dataLines    [][]byte
+	forward      bool
+	sawSSE       bool
+	sawDone      bool
+	currentEvent string
+	streamErr    *Error
+}
+
+func (s *streamBootstrapState) streamError() error {
+	if s == nil || s.streamErr == nil {
+		return nil
+	}
+	return s.streamErr
 }
 
 func (s *streamBootstrapState) flushData() {
 	if len(s.dataLines) == 0 {
+		s.currentEvent = ""
 		return
 	}
 	data := bytes.Join(s.dataLines, []byte("\n"))
 	s.dataLines = s.dataLines[:0]
+	currentEvent := s.currentEvent
+	s.currentEvent = ""
 	if bytes.Equal(data, []byte("[DONE]")) {
 		s.acc.recognized = true
 		s.acc.terminal = true
@@ -1325,7 +1341,13 @@ func (s *streamBootstrapState) flushData() {
 		return
 	}
 	if len(data) == 0 {
-		s.acc.sawMetadataOnly = true
+		if currentEvent != "error" {
+			s.acc.sawMetadataOnly = true
+		}
+		return
+	}
+	if err := evalProviderError(data, currentEvent); err != nil {
+		s.streamErr = err
 		return
 	}
 	if !s.acc.evalJSON(data) {
@@ -1368,12 +1390,15 @@ func (s *streamBootstrapState) processSingleLine(line []byte) {
 	switch {
 	case bytes.HasPrefix(line, []byte("event:")):
 		s.sawSSE = true
-		event := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("event:")))
-		if bytes.Equal(event, []byte("message_stop")) {
+		event := strings.TrimSpace(string(bytes.TrimPrefix(line, []byte("event:"))))
+		s.currentEvent = event
+		if event == "message_stop" {
 			s.acc.recognized = true
 			s.acc.terminal = true
 			s.acc.sawMessageData = true
 			s.sawDone = true
+		} else if event == "error" {
+			// Do not mark metadata only as success signal on error event
 		} else {
 			s.acc.sawMetadataOnly = true
 		}
@@ -1397,7 +1422,9 @@ func (s *streamBootstrapState) processSingleLine(line []byte) {
 		s.dataLines = append(s.dataLines, line)
 	default:
 		if classify := classifyJSONBuffer(line); classify == jsonBufComplete || classify == jsonBufIncomplete {
-			if !s.acc.evalJSON(line) {
+			if err := evalProviderError(line, ""); err != nil {
+				s.streamErr = err
+			} else if !s.acc.evalJSON(line) {
 				s.acc.sawUnknownData = true
 			}
 		} else {
@@ -1453,7 +1480,9 @@ func (s *streamBootstrapState) observe(fragment []byte) bool {
 	}
 	switch classifyJSONBuffer(trimmed) {
 	case jsonBufComplete:
-		if !s.acc.evalJSON(trimmed) {
+		if err := evalProviderError(trimmed, ""); err != nil {
+			s.streamErr = err
+		} else if !s.acc.evalJSON(trimmed) {
 			s.acc.sawUnknownData = true
 		}
 		s.pending = s.pending[:0]
@@ -1499,6 +1528,9 @@ func (s *streamBootstrapState) hasMeaningfulOutput() bool {
 	if s.acc.hasContent || s.acc.hasToolCalls || s.acc.blocked || (s.acc.sawUsage && s.acc.completionTokens > 0) || s.acc.sawUnknownData {
 		return true
 	}
+	if s.streamErr != nil {
+		return false
+	}
 	if !s.acc.recognized && !s.sawSSE && s.bytes > 0 {
 		return true
 	}
@@ -1506,7 +1538,308 @@ func (s *streamBootstrapState) hasMeaningfulOutput() bool {
 }
 
 func (s *streamBootstrapState) shouldForward() bool {
+	if s.streamErr != nil {
+		return false
+	}
 	return s.acc.hasContent || s.acc.hasToolCalls || s.acc.blocked || (s.acc.sawUsage && s.acc.completionTokens > 0) || s.acc.sawUnknownData || (!s.acc.recognized && !s.sawSSE)
+}
+
+func evalProviderError(data []byte, sseEvent string) *Error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return nil
+	}
+
+	if strings.EqualFold(sseEvent, "error") {
+		return parseStreamErrorDetails(trimmed, sseEvent)
+	}
+
+	if !bytes.HasPrefix(trimmed, []byte("{")) {
+		return nil
+	}
+
+	var envelope struct {
+		Type    string          `json:"type"`
+		Error   json.RawMessage `json:"error"`
+		Message string          `json:"message"`
+		Code    json.RawMessage `json:"code"`
+		Status  string          `json:"status"`
+	}
+	if err := json.Unmarshal(trimmed, &envelope); err != nil {
+		return nil
+	}
+
+	isError := false
+	if len(envelope.Error) > 0 && !bytes.Equal(envelope.Error, []byte("null")) {
+		isError = true
+	} else if strings.EqualFold(envelope.Type, "error") {
+		isError = true
+	}
+
+	if !isError {
+		return nil
+	}
+
+	return parseStreamErrorFromEnvelope(trimmed, envelope, sseEvent)
+}
+
+func parseStreamErrorFromEnvelope(data []byte, envelope struct {
+	Type    string          `json:"type"`
+	Error   json.RawMessage `json:"error"`
+	Message string          `json:"message"`
+	Code    json.RawMessage `json:"code"`
+	Status  string          `json:"status"`
+}, sseEvent string) *Error {
+	var detail struct {
+		Message string          `json:"message"`
+		Type    string          `json:"type"`
+		Code    json.RawMessage `json:"code"`
+		Status  string          `json:"status"`
+	}
+
+	var rawErrorString string
+	if len(envelope.Error) > 0 {
+		trimmedErr := bytes.TrimSpace(envelope.Error)
+		if bytes.HasPrefix(trimmedErr, []byte("{")) {
+			_ = json.Unmarshal(trimmedErr, &detail)
+		} else if bytes.HasPrefix(trimmedErr, []byte("\"")) {
+			_ = json.Unmarshal(trimmedErr, &rawErrorString)
+		}
+	}
+
+	message := detail.Message
+	if message == "" {
+		message = envelope.Message
+	}
+	if message == "" {
+		message = rawErrorString
+	}
+	if message == "" && detail.Type != "" {
+		message = detail.Type
+	}
+	if message == "" && detail.Status != "" {
+		message = detail.Status
+	}
+	if message == "" {
+		message = "upstream stream error"
+	}
+
+	code := ""
+	var rawCodeInt int
+
+	extractCode := func(raw json.RawMessage) {
+		if len(raw) == 0 {
+			return
+		}
+		var strCode string
+		if json.Unmarshal(raw, &strCode) == nil && strings.TrimSpace(strCode) != "" {
+			code = strings.TrimSpace(strCode)
+			if num, err := strconv.Atoi(code); err == nil && num > 0 {
+				rawCodeInt = num
+			}
+			return
+		}
+		var num json.Number
+		if json.Unmarshal(raw, &num) == nil {
+			if n, err := num.Int64(); err == nil && n > 0 {
+				rawCodeInt = int(n)
+				code = strconv.Itoa(rawCodeInt)
+			}
+		}
+	}
+
+	extractCode(detail.Code)
+	if code == "" {
+		extractCode(envelope.Code)
+	}
+	if code == "" && detail.Type != "" {
+		code = detail.Type
+	}
+	if code == "" && detail.Status != "" {
+		code = detail.Status
+	}
+	if code == "" && envelope.Type != "" && !strings.EqualFold(envelope.Type, "error") {
+		code = envelope.Type
+	}
+
+	status := 0
+	if rawCodeInt > 0 {
+		status = rawCodeInt
+	}
+
+	statusStr := strings.TrimSpace(detail.Status)
+	if statusStr == "" {
+		statusStr = strings.TrimSpace(envelope.Status)
+	}
+
+	if status == 0 && statusStr != "" {
+		switch strings.ToUpper(statusStr) {
+		case "RESOURCE_EXHAUSTED":
+			status = http.StatusTooManyRequests
+		case "UNAUTHENTICATED":
+			status = http.StatusUnauthorized
+		case "PERMISSION_DENIED":
+			status = http.StatusForbidden
+		case "UNAVAILABLE":
+			status = http.StatusServiceUnavailable
+		case "DEADLINE_EXCEEDED":
+			status = http.StatusGatewayTimeout
+		case "INTERNAL":
+			status = http.StatusInternalServerError
+		case "INVALID_ARGUMENT", "FAILED_PRECONDITION":
+			status = http.StatusBadRequest
+		case "NOT_FOUND":
+			status = http.StatusNotFound
+		case "ALREADY_EXISTS":
+			status = http.StatusConflict
+		}
+	}
+
+	typeStr := strings.TrimSpace(detail.Type)
+	if typeStr == "" {
+		typeStr = strings.TrimSpace(envelope.Type)
+	}
+
+	if status == 0 && typeStr != "" {
+		switch strings.ToLower(typeStr) {
+		case "overloaded_error", "overloaded":
+			status = http.StatusServiceUnavailable
+		case "rate_limit_error", "rate_limit_exceeded", "insufficient_quota", "quota_exceeded", "requests":
+			status = http.StatusTooManyRequests
+		case "authentication_error", "invalid_api_key", "unauthorized":
+			status = http.StatusUnauthorized
+		case "permission_error", "forbidden":
+			status = http.StatusForbidden
+		case "not_found_error":
+			status = http.StatusNotFound
+		case "invalid_request_error", "bad_request_error", "invalid_prompt":
+			status = http.StatusBadRequest
+		case "api_error", "internal_server_error":
+			status = http.StatusInternalServerError
+		}
+	}
+
+	if status == 0 && code != "" {
+		switch strings.ToLower(code) {
+		case "overloaded_error", "overloaded":
+			status = http.StatusServiceUnavailable
+		case "rate_limit_error", "rate_limit_exceeded", "insufficient_quota", "quota_exceeded":
+			status = http.StatusTooManyRequests
+		case "authentication_error", "invalid_api_key", "unauthorized":
+			status = http.StatusUnauthorized
+		case "permission_error", "forbidden":
+			status = http.StatusForbidden
+		case "not_found_error":
+			status = http.StatusNotFound
+		case "invalid_request_error", "bad_request_error", "invalid_prompt", "cyber_policy", "context_length_exceeded":
+			status = http.StatusBadRequest
+		case "api_error", "internal_server_error":
+			status = http.StatusInternalServerError
+		}
+	}
+
+	if status == 0 {
+		lowerMsg := strings.ToLower(message)
+		switch {
+		case strings.Contains(lowerMsg, "rate limit") || strings.Contains(lowerMsg, "resource exhausted") || strings.Contains(lowerMsg, "too many requests") || strings.Contains(lowerMsg, "quota"):
+			status = http.StatusTooManyRequests
+		case strings.Contains(lowerMsg, "overloaded"):
+			status = http.StatusServiceUnavailable
+		case strings.Contains(lowerMsg, "unauthorized") || strings.Contains(lowerMsg, "invalid api key") || strings.Contains(lowerMsg, "invalid x-api-key") || strings.Contains(lowerMsg, "unauthenticated"):
+			status = http.StatusUnauthorized
+		case strings.Contains(lowerMsg, "permission denied") || strings.Contains(lowerMsg, "forbidden"):
+			status = http.StatusForbidden
+		default:
+			status = http.StatusBadGateway
+		}
+	}
+
+	err := &Error{
+		Code:       code,
+		Message:    message,
+		HTTPStatus: status,
+	}
+
+	if isRequestInvalidError(err) || clienterror.IsRequestFault(status, errors.New(string(data))) {
+		err.Retryable = false
+	} else {
+		err.Retryable = true
+	}
+
+	return err
+}
+
+func parseStreamErrorDetails(data []byte, sseEvent string) *Error {
+	trimmed := bytes.TrimSpace(data)
+	if bytes.HasPrefix(trimmed, []byte("{")) {
+		var envelope struct {
+			Type    string          `json:"type"`
+			Error   json.RawMessage `json:"error"`
+			Message string          `json:"message"`
+			Code    json.RawMessage `json:"code"`
+			Status  string          `json:"status"`
+		}
+		if err := json.Unmarshal(trimmed, &envelope); err == nil {
+			return parseStreamErrorFromEnvelope(trimmed, envelope, sseEvent)
+		}
+	}
+	msg := string(trimmed)
+	if msg == "" {
+		msg = "upstream stream error"
+	}
+	status := 0
+	lowerMsg := strings.ToLower(msg)
+	switch {
+	case strings.Contains(lowerMsg, "rate limit") || strings.Contains(lowerMsg, "resource exhausted") || strings.Contains(lowerMsg, "too many requests") || strings.Contains(lowerMsg, "quota"):
+		status = http.StatusTooManyRequests
+	case strings.Contains(lowerMsg, "overloaded"):
+		status = http.StatusServiceUnavailable
+	case strings.Contains(lowerMsg, "unauthorized") || strings.Contains(lowerMsg, "invalid api key") || strings.Contains(lowerMsg, "invalid x-api-key") || strings.Contains(lowerMsg, "unauthenticated"):
+		status = http.StatusUnauthorized
+	case strings.Contains(lowerMsg, "permission denied") || strings.Contains(lowerMsg, "forbidden"):
+		status = http.StatusForbidden
+	default:
+		status = http.StatusBadGateway
+	}
+	err := &Error{
+		Message:    msg,
+		HTTPStatus: status,
+	}
+	if isRequestInvalidError(err) {
+		err.Retryable = false
+	} else {
+		err.Retryable = true
+	}
+	return err
+}
+
+func detectStreamPayloadError(payload []byte) *Error {
+	trimmed := bytes.TrimSpace(payload)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	if isSSEPayload(trimmed) {
+		var currentEvent string
+		for _, line := range bytes.Split(trimmed, []byte("\n")) {
+			line = bytes.TrimSpace(line)
+			if len(line) == 0 {
+				currentEvent = ""
+				continue
+			}
+			if bytes.HasPrefix(line, []byte("event:")) {
+				currentEvent = strings.TrimSpace(string(bytes.TrimPrefix(line, []byte("event:"))))
+				continue
+			}
+			if bytes.HasPrefix(line, []byte("data:")) {
+				data := parseSSEDataLine(line)
+				if err := evalProviderError(data, currentEvent); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	return evalProviderError(trimmed, "")
 }
 
 type jsonBufferStatus int
