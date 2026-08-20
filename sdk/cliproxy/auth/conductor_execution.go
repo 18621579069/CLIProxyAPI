@@ -368,6 +368,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 		entry := logEntryWithRequestID(ctx)
 		debugLogAuthSelection(entry, auth, provider, routeModel)
 		publishSelectedAuthMetadata(opts.Metadata, auth)
+		copySelectedAuthMetadata(pickOpts.Metadata, opts.Metadata)
 
 		t[auth.ID] = struct{}{}
 		execCtx := ctx
@@ -547,6 +548,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 		entry := logEntryWithRequestID(ctx)
 		debugLogAuthSelection(entry, auth, provider, routeModel)
 		publishSelectedAuthMetadata(opts.Metadata, auth)
+		copySelectedAuthMetadata(pickOpts.Metadata, opts.Metadata)
 
 		t[auth.ID] = struct{}{}
 		execCtx := ctx
@@ -771,6 +773,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 			}
 		}
 		publishSelectedAuthMetadata(opts.Metadata, auth)
+		copySelectedAuthMetadata(pickOpts.Metadata, opts.Metadata)
 
 		t[auth.ID] = struct{}{}
 		execCtx := ctx
@@ -1294,6 +1297,23 @@ func publishSelectedAuthMetadata(meta map[string]any, auth *Auth) {
 		meta[cliproxyexecutor.SelectedAuthIndexMetadataKey] = authIndex
 		if callback, ok := meta[cliproxyexecutor.SelectedAuthIndexCallbackMetadataKey].(func(string)); ok && callback != nil {
 			callback(authIndex)
+		}
+	}
+}
+
+// copySelectedAuthMetadata mirrors the resolved selected-auth keys from src into
+// a cloned per-attempt metadata map so the after-auth interceptor observes the
+// current attempt instead of the previous one. It deliberately skips the publish
+// callbacks: dst is a shallow copy of src and carries the very same callback
+// functions, so republishing would fire them twice per failover attempt. When
+// dst and src are the same map the copy is a no-op self-assignment.
+func copySelectedAuthMetadata(dst, src map[string]any) {
+	if len(dst) == 0 || len(src) == 0 {
+		return
+	}
+	for _, key := range []string{cliproxyexecutor.SelectedAuthMetadataKey, cliproxyexecutor.SelectedAuthIndexMetadataKey} {
+		if value, ok := src[key]; ok {
+			dst[key] = value
 		}
 	}
 }
