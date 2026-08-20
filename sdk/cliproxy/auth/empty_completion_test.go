@@ -746,6 +746,26 @@ func TestEmptyCompletionPredicate(t *testing.T) {
 			expected: true,
 		},
 		{
+			name:     "web_search_call stream populated action is not empty",
+			payload:  []byte("data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"web_search_call\",\"status\":\"completed\",\"action\":{\"type\":\"search\",\"query\":\"weather\"}}}\n\ndata: [DONE]\n\n"),
+			expected: false,
+		},
+		{
+			name:     "computer_call stream populated action is not empty",
+			payload:  []byte("data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"computer_call\",\"status\":\"completed\",\"action\":{\"type\":\"click\",\"x\":100,\"y\":200}}}\n\ndata: [DONE]\n\n"),
+			expected: false,
+		},
+		{
+			name:     "web_search_call stream id only and empty action object is empty",
+			payload:  []byte("data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"call_1\",\"call_id\":\"call_1\",\"type\":\"web_search_call\",\"status\":\"in_progress\",\"action\":{}}}\n\ndata: [DONE]\n\n"),
+			expected: true,
+		},
+		{
+			name:     "web_search_call stream id only and no action is empty",
+			payload:  []byte("data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"call_1\",\"call_id\":\"call_1\",\"type\":\"web_search_call\",\"status\":\"in_progress\"}}\n\ndata: [DONE]\n\n"),
+			expected: true,
+		},
+		{
 			name:     "gemini sse empty candidates array is empty",
 			payload:  []byte("data: {\"candidates\":[],\"usageMetadata\":{\"candidatesTokenCount\":0}}\n\n"),
 			expected: true,
@@ -3196,6 +3216,85 @@ func TestResponsesCallItemLateNameAndEmptyArgs(t *testing.T) {
 		}
 		if !detector.HasMeaningfulOutput() {
 			t.Fatal("detector.HasMeaningfulOutput() = false, want true")
+		}
+	})
+}
+
+func TestResponsesCallItemActionPayload(t *testing.T) {
+	webSearchPopulatedAction := []byte("event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"ws_123\",\"call_id\":\"call_123\",\"type\":\"web_search_call\",\"status\":\"completed\",\"action\":{\"type\":\"search\",\"query\":\"weather\"}}}\n\n")
+	computerCallPopulatedAction := []byte("event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"cc_123\",\"call_id\":\"call_123\",\"type\":\"computer_call\",\"status\":\"completed\",\"action\":{\"type\":\"click\",\"x\":100,\"y\":200}}}\n\n")
+	emptyActionItem := []byte("event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"ws_123\",\"call_id\":\"call_123\",\"type\":\"web_search_call\",\"status\":\"in_progress\",\"action\":{}}}\n\n")
+	noActionItem := []byte("event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"ws_123\",\"call_id\":\"call_123\",\"type\":\"web_search_call\",\"status\":\"in_progress\"}}\n\n")
+
+	t.Run("web_search_call item with populated action marks meaningful and forwards", func(t *testing.T) {
+		var detector StreamBootstrapDetector
+		if !detector.Observe(webSearchPopulatedAction) {
+			t.Fatal("detector.Observe() = false for web_search_call with populated action, want true")
+		}
+		if !detector.HasMeaningfulOutput() {
+			t.Fatal("detector.HasMeaningfulOutput() = false for web_search_call with populated action, want true")
+		}
+	})
+
+	t.Run("computer_call item with populated action marks meaningful and forwards", func(t *testing.T) {
+		var detector StreamBootstrapDetector
+		if !detector.Observe(computerCallPopulatedAction) {
+			t.Fatal("detector.Observe() = false for computer_call with populated action, want true")
+		}
+		if !detector.HasMeaningfulOutput() {
+			t.Fatal("detector.HasMeaningfulOutput() = false for computer_call with populated action, want true")
+		}
+	})
+
+	t.Run("responses call item with id and empty action object does not mark meaningful and allows failover", func(t *testing.T) {
+		var detector StreamBootstrapDetector
+		if detector.Observe(emptyActionItem) {
+			t.Fatal("detector.Observe() = true for item with empty action object, want false")
+		}
+		if detector.HasMeaningfulOutput() {
+			t.Fatal("detector.HasMeaningfulOutput() = true for item with empty action object, want false")
+		}
+
+		errUpstream := errors.New("upstream failed after empty action item")
+		ch := make(chan cliproxyexecutor.StreamChunk, 2)
+		ch <- cliproxyexecutor.StreamChunk{Payload: emptyActionItem}
+		ch <- cliproxyexecutor.StreamChunk{Err: errUpstream}
+		close(ch)
+		buffered, closed, err := readStreamBootstrap(context.Background(), ch)
+		if !errors.Is(err, errUpstream) {
+			t.Fatalf("readStreamBootstrap error = %v, want %v", err, errUpstream)
+		}
+		if len(buffered) != 0 {
+			t.Fatalf("readStreamBootstrap buffered = %d, want 0 on failover error", len(buffered))
+		}
+		if closed {
+			t.Fatal("readStreamBootstrap returned closed = true, want false")
+		}
+	})
+
+	t.Run("responses call item with id and no action does not mark meaningful and allows failover", func(t *testing.T) {
+		var detector StreamBootstrapDetector
+		if detector.Observe(noActionItem) {
+			t.Fatal("detector.Observe() = true for item with no action, want false")
+		}
+		if detector.HasMeaningfulOutput() {
+			t.Fatal("detector.HasMeaningfulOutput() = true for item with no action, want false")
+		}
+
+		errUpstream := errors.New("upstream failed after no action item")
+		ch := make(chan cliproxyexecutor.StreamChunk, 2)
+		ch <- cliproxyexecutor.StreamChunk{Payload: noActionItem}
+		ch <- cliproxyexecutor.StreamChunk{Err: errUpstream}
+		close(ch)
+		buffered, closed, err := readStreamBootstrap(context.Background(), ch)
+		if !errors.Is(err, errUpstream) {
+			t.Fatalf("readStreamBootstrap error = %v, want %v", err, errUpstream)
+		}
+		if len(buffered) != 0 {
+			t.Fatalf("readStreamBootstrap buffered = %d, want 0 on failover error", len(buffered))
+		}
+		if closed {
+			t.Fatal("readStreamBootstrap returned closed = true, want false")
 		}
 	})
 }
