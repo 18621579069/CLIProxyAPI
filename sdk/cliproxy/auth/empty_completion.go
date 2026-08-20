@@ -571,6 +571,81 @@ var openAIResponseEventTypes = map[string]bool{
 	"codex.response.metadata":                true,
 }
 
+var interactionsEventTypes = map[string]bool{
+	"interaction.created":       true,
+	"interaction.status_update": true,
+	"interaction.completed":     true,
+	"interaction.failed":        true,
+	"step.start":                true,
+	"step.delta":                true,
+	"step.stop":                 true,
+}
+
+type interactionsChunk struct {
+	Object        string                 `json:"object"`
+	EventType     string                 `json:"event_type"`
+	Type          string                 `json:"type"`
+	Status        string                 `json:"status"`
+	InteractionID string                 `json:"interaction_id"`
+	Steps         []interactionsStep     `json:"steps"`
+	Step          *interactionsStep      `json:"step"`
+	Delta         *interactionsDelta     `json:"delta"`
+	Usage         *interactionsUsage     `json:"usage"`
+	Interaction   *struct {
+		ID     string             `json:"id"`
+		Status string             `json:"status"`
+		Object string             `json:"object"`
+		Steps  []interactionsStep `json:"steps"`
+		Usage  *interactionsUsage `json:"usage"`
+	} `json:"interaction"`
+}
+
+type interactionsUsage struct {
+	OutputTokens      *tokenCount `json:"output_tokens"`
+	TotalOutputTokens *tokenCount `json:"total_output_tokens"`
+	CompletionTokens  *tokenCount `json:"completion_tokens"`
+}
+
+type interactionsStep struct {
+	ID        string                `json:"id"`
+	CallID    string                `json:"call_id"`
+	Type      string                `json:"type"`
+	Name      string                `json:"name"`
+	Arguments json.RawMessage       `json:"arguments"`
+	Content   []interactionsContent `json:"content"`
+	Result    json.RawMessage       `json:"result"`
+}
+
+type interactionsContent struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type interactionsDelta struct {
+	Type      string          `json:"type"`
+	Text      string          `json:"text"`
+	Arguments json.RawMessage `json:"arguments"`
+	Signature string          `json:"signature"`
+	Name      string          `json:"name"`
+	Content   *struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"content"`
+	Result json.RawMessage `json:"result"`
+}
+
+func hasMeaningfulInteractionsArguments(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	var str string
+	if err := json.Unmarshal(trimmed, &str); err == nil {
+		return hasMeaningfulJSONArguments(str)
+	}
+	return nonEmptyJSONPayload(raw)
+}
+
 // emptyCompletionAccum accumulates the properties relevant to deciding whether
 // an OpenAI-, Claude-, or Gemini-style completion is empty.
 type emptyCompletionAccum struct {
@@ -605,7 +680,7 @@ func (a *emptyCompletionAccum) evalJSON(data []byte) bool {
 			recognized = true
 			a.blocked = true
 			a.terminal = true
-		} else if a.evalOpenAI(v) || a.evalClaude(v) || a.evalOpenAIResponse(v) || a.evalGemini(v) {
+		} else if a.evalOpenAI(v) || a.evalClaude(v) || a.evalOpenAIResponse(v) || a.evalGemini(v) || a.evalInteractions(v) {
 			recognized = true
 		} else {
 			a.sawUnknownData = true
@@ -1275,6 +1350,148 @@ func (a *emptyCompletionAccum) evalGemini(data []byte) bool {
 	}
 
 	return true
+}
+
+func (a *emptyCompletionAccum) evalInteractions(data []byte) bool {
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal(data, &probe); err != nil {
+		return false
+	}
+
+	var evType string
+	if raw := probe["event_type"]; raw != nil {
+		_ = json.Unmarshal(raw, &evType)
+	}
+	if evType == "" {
+		if raw := probe["type"]; raw != nil {
+			_ = json.Unmarshal(raw, &evType)
+		}
+	}
+
+	var objName string
+	if raw := probe["object"]; raw != nil {
+		_ = json.Unmarshal(raw, &objName)
+	}
+
+	isInteractions := objName == "interaction" ||
+		interactionsEventTypes[evType] ||
+		hasJSONKey(data, "interaction") ||
+		(hasJSONKey(data, "steps") && (hasJSONKey(data, "status") || hasJSONKey(data, "interaction_id")))
+
+	if !isInteractions {
+		return false
+	}
+
+	a.recognized = true
+	a.sawMessageData = true
+
+	var chunk interactionsChunk
+	if err := json.Unmarshal(data, &chunk); err != nil {
+		return true
+	}
+
+	status := chunk.Status
+	if chunk.Interaction != nil && chunk.Interaction.Status != "" {
+		status = chunk.Interaction.Status
+	}
+
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "completed":
+		a.terminal = true
+	case "failed", "cancelled", "error", "blocked", "incomplete":
+		a.terminal = true
+		a.blocked = true
+	case "requires_action":
+		a.terminal = true
+		a.blocked = true
+	}
+
+	if evType == "interaction.completed" {
+		a.terminal = true
+	} else if evType == "interaction.failed" {
+		a.terminal = true
+		a.blocked = true
+	}
+
+	a.evalInteractionsUsage(chunk.Usage)
+	if chunk.Interaction != nil {
+		a.evalInteractionsUsage(chunk.Interaction.Usage)
+	}
+
+	if len(chunk.Steps) == 0 && chunk.Interaction != nil {
+		a.evalInteractionsSteps(chunk.Interaction.Steps)
+	} else {
+		a.evalInteractionsSteps(chunk.Steps)
+	}
+	if chunk.Step != nil {
+		a.evalInteractionsSteps([]interactionsStep{*chunk.Step})
+	}
+
+	if chunk.Delta != nil {
+		if strings.TrimSpace(chunk.Delta.Text) != "" {
+			a.hasContent = true
+		}
+		if chunk.Delta.Content != nil && strings.TrimSpace(chunk.Delta.Content.Text) != "" {
+			a.hasContent = true
+		}
+		if strings.TrimSpace(chunk.Delta.Signature) != "" {
+			a.hasContent = true
+		}
+		if strings.TrimSpace(chunk.Delta.Name) != "" || hasMeaningfulInteractionsArguments(chunk.Delta.Arguments) {
+			a.hasToolCalls = true
+		}
+		if nonEmptyJSONPayload(chunk.Delta.Result) {
+			a.hasContent = true
+		}
+	}
+
+	return true
+}
+
+func (a *emptyCompletionAccum) evalInteractionsUsage(usage *interactionsUsage) {
+	if usage == nil {
+		return
+	}
+	if usage.OutputTokens != nil {
+		a.sawUsage = true
+		a.addUsage(*usage.OutputTokens)
+	}
+	if usage.TotalOutputTokens != nil {
+		a.sawUsage = true
+		a.addUsage(*usage.TotalOutputTokens)
+	}
+	if usage.CompletionTokens != nil {
+		a.sawUsage = true
+		a.addUsage(*usage.CompletionTokens)
+	}
+}
+
+func (a *emptyCompletionAccum) evalInteractionsSteps(steps []interactionsStep) {
+	for _, step := range steps {
+		stepType := strings.ToLower(strings.TrimSpace(step.Type))
+		switch stepType {
+		case "function_call":
+			if strings.TrimSpace(step.Name) != "" || hasMeaningfulInteractionsArguments(step.Arguments) {
+				a.hasToolCalls = true
+			}
+		case "function_result":
+			if strings.TrimSpace(step.Name) != "" || nonEmptyJSONPayload(step.Result) {
+				a.hasContent = true
+			}
+		default:
+			if strings.TrimSpace(step.Name) != "" || hasMeaningfulInteractionsArguments(step.Arguments) {
+				a.hasToolCalls = true
+			}
+			if nonEmptyJSONPayload(step.Result) {
+				a.hasContent = true
+			}
+		}
+		for _, content := range step.Content {
+			if strings.TrimSpace(content.Text) != "" {
+				a.hasContent = true
+			}
+		}
+	}
 }
 
 // empty reports whether the accumulated stream is an empty completion.
