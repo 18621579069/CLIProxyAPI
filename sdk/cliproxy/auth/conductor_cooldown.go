@@ -1000,7 +1000,9 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 				registry.GetGlobalRegistry().SuspendClientModel(result.AuthID, modelKey, suspendReason)
 			}
 		} else {
-			registry.GetGlobalRegistry().SuspendClientModel(result.AuthID, modelKey, suspendReason)
+			// A model-specific reason must overwrite a stale credential-wide one, otherwise the
+			// sibling-resume loop above would clear this suspension when another model succeeds.
+			registry.GetGlobalRegistry().SuspendClientModelReplacingReasons(result.AuthID, modelKey, suspendReason, credentialWideCooldownReasons...)
 		}
 	}
 

@@ -736,11 +736,25 @@ func (r *ModelRegistry) ClearModelQuotaExceeded(clientID, modelID string) {
 }
 
 // SuspendClientModel marks a client's model as temporarily unavailable until explicitly resumed.
+// When the client is already suspended for the model, the existing reason is never replaced.
 // Parameters:
 //   - clientID: The client to suspend
 //   - modelID: The model affected by the suspension
 //   - reason: Optional description for observability
 func (r *ModelRegistry) SuspendClientModel(clientID, modelID, reason string) {
+	r.SuspendClientModelReplacingReasons(clientID, modelID, reason)
+}
+
+// SuspendClientModelReplacingReasons marks a client's model as temporarily unavailable. When the
+// client is already suspended for the model, the stored reason is replaced only if the existing
+// reason matches one of replaceable; otherwise the existing (more specific) reason is preserved.
+// Calling it without replaceable reasons is equivalent to SuspendClientModel.
+// Parameters:
+//   - clientID: The client to suspend
+//   - modelID: The model affected by the suspension
+//   - reason: Optional description for observability
+//   - replaceable: Suspension reasons that may be overwritten by reason
+func (r *ModelRegistry) SuspendClientModelReplacingReasons(clientID, modelID, reason string, replaceable ...string) {
 	if clientID == "" || modelID == "" {
 		return
 	}
@@ -755,8 +769,20 @@ func (r *ModelRegistry) SuspendClientModel(clientID, modelID, reason string) {
 	if registration.SuspendedClients == nil {
 		registration.SuspendedClients = make(map[string]string)
 	}
-	if _, already := registration.SuspendedClients[clientID]; already {
-		return
+	if existingReason, already := registration.SuspendedClients[clientID]; already {
+		if existingReason == reason {
+			return
+		}
+		canReplace := false
+		for _, rep := range replaceable {
+			if existingReason == rep {
+				canReplace = true
+				break
+			}
+		}
+		if !canReplace {
+			return
+		}
 	}
 	registration.SuspendedClients[clientID] = reason
 	registration.LastUpdated = time.Now()

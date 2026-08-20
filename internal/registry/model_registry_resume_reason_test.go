@@ -44,3 +44,43 @@ func TestResumeClientModelIfReason_RacePreservesNewerSuspension(t *testing.T) {
 		t.Fatalf("suspension reason after resume = %q, want empty", reason)
 	}
 }
+
+func TestSuspendClientModelReplacingReasons(t *testing.T) {
+	r := newTestModelRegistry()
+	const (
+		clientID = "auth-1"
+		modelID  = "provider/model-1"
+	)
+	r.RegisterClient(clientID, "provider", []*ModelInfo{{ID: modelID}})
+
+	// 1. Initial suspension inserts reason.
+	r.SuspendClientModelReplacingReasons(clientID, modelID, "invalid_api_key")
+	if reason := r.GetClientModelSuspensionReason(clientID, modelID); reason != "invalid_api_key" {
+		t.Fatalf("initial suspension reason = %q, want invalid_api_key", reason)
+	}
+
+	// 2. Already suspended with a replaceable reason -> reason replaced.
+	r.SuspendClientModelReplacingReasons(clientID, modelID, "not_found", "invalid_api_key")
+	if reason := r.GetClientModelSuspensionReason(clientID, modelID); reason != "not_found" {
+		t.Fatalf("suspension reason after replacement = %q, want not_found", reason)
+	}
+
+	// 3. Already suspended with a non-replaceable reason -> reason preserved.
+	r.SuspendClientModelReplacingReasons(clientID, modelID, "invalid_api_key", "quota")
+	if reason := r.GetClientModelSuspensionReason(clientID, modelID); reason != "not_found" {
+		t.Fatalf("suspension reason after non-matching replacement = %q, want not_found (preserved)", reason)
+	}
+
+	// 4. Already suspended with no replaceable args -> reason preserved (behaves like SuspendClientModel).
+	r.SuspendClientModelReplacingReasons(clientID, modelID, "invalid_api_key")
+	if reason := r.GetClientModelSuspensionReason(clientID, modelID); reason != "not_found" {
+		t.Fatalf("suspension reason without replaceable args = %q, want not_found (preserved)", reason)
+	}
+
+	// 5. SuspendClientModel delegation preserves existing reason.
+	r.SuspendClientModel(clientID, modelID, "invalid_api_key")
+	if reason := r.GetClientModelSuspensionReason(clientID, modelID); reason != "not_found" {
+		t.Fatalf("suspension reason via SuspendClientModel = %q, want not_found (preserved)", reason)
+	}
+}
+
