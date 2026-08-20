@@ -582,15 +582,15 @@ var interactionsEventTypes = map[string]bool{
 }
 
 type interactionsChunk struct {
-	Object        string                 `json:"object"`
-	EventType     string                 `json:"event_type"`
-	Type          string                 `json:"type"`
-	Status        string                 `json:"status"`
-	InteractionID string                 `json:"interaction_id"`
-	Steps         []interactionsStep     `json:"steps"`
-	Step          *interactionsStep      `json:"step"`
-	Delta         *interactionsDelta     `json:"delta"`
-	Usage         *interactionsUsage     `json:"usage"`
+	Object        string             `json:"object"`
+	EventType     string             `json:"event_type"`
+	Type          string             `json:"type"`
+	Status        string             `json:"status"`
+	InteractionID string             `json:"interaction_id"`
+	Steps         []interactionsStep `json:"steps"`
+	Step          *interactionsStep  `json:"step"`
+	Delta         *interactionsDelta `json:"delta"`
+	Usage         *interactionsUsage `json:"usage"`
 	Interaction   *struct {
 		ID     string             `json:"id"`
 		Status string             `json:"status"`
@@ -607,24 +607,59 @@ type interactionsUsage struct {
 }
 
 type interactionsStep struct {
-	ID        string                `json:"id"`
-	CallID    string                `json:"call_id"`
-	Type      string                `json:"type"`
-	Name      string                `json:"name"`
-	Arguments json.RawMessage       `json:"arguments"`
-	Content   []interactionsContent `json:"content"`
-	Result    json.RawMessage       `json:"result"`
+	ID                    string                    `json:"id"`
+	CallID                string                    `json:"call_id"`
+	Type                  string                    `json:"type"`
+	Name                  string                    `json:"name"`
+	Arguments             json.RawMessage           `json:"arguments"`
+	Content               []interactionsContent     `json:"content"`
+	Result                json.RawMessage           `json:"result"`
+	Signature             string                    `json:"signature"`
+	ThoughtSignature      string                    `json:"thought_signature"`
+	ThoughtSignatureCamel string                    `json:"thoughtSignature"`
+	EncryptedContent      string                    `json:"encrypted_content"`
+	ExtraContent          *interactionsExtraContent `json:"extra_content"`
+}
+
+// interactionsExtraContent carries the vendor-specific envelope Gemini uses to
+// ship a thought signature alongside a step.
+type interactionsExtraContent struct {
+	Google *struct {
+		ThoughtSignature string `json:"thought_signature"`
+	} `json:"google"`
+}
+
+// hasSignature reports whether the step carries a reasoning signature. A step
+// that only carries a signature is still a meaningful upstream answer: dropping
+// it makes the turn look empty and costs the signature on the next request.
+func (s *interactionsStep) hasSignature() bool {
+	if s == nil {
+		return false
+	}
+	if strings.TrimSpace(s.Signature) != "" ||
+		strings.TrimSpace(s.ThoughtSignature) != "" ||
+		strings.TrimSpace(s.ThoughtSignatureCamel) != "" ||
+		strings.TrimSpace(s.EncryptedContent) != "" {
+		return true
+	}
+	if s.ExtraContent != nil && s.ExtraContent.Google != nil {
+		return strings.TrimSpace(s.ExtraContent.Google.ThoughtSignature) != ""
+	}
+	return false
 }
 
 type interactionsContent struct {
-	Type      string `json:"type"`
-	Text      string `json:"text"`
-	Data      string `json:"data"`
-	FileURI   string `json:"file_uri"`
-	FileUri   string `json:"fileUri"`
-	URL       string `json:"url"`
-	MimeType  string `json:"mime_type"`
-	Mime_Type string `json:"mimeType"`
+	Type                  string `json:"type"`
+	Text                  string `json:"text"`
+	Data                  string `json:"data"`
+	FileURI               string `json:"file_uri"`
+	FileUri               string `json:"fileUri"`
+	URL                   string `json:"url"`
+	MimeType              string `json:"mime_type"`
+	Mime_Type             string `json:"mimeType"`
+	Signature             string `json:"signature"`
+	ThoughtSignature      string `json:"thought_signature"`
+	ThoughtSignatureCamel string `json:"thoughtSignature"`
 }
 
 func (c *interactionsContent) hasMeaningfulContent() bool {
@@ -638,21 +673,28 @@ func (c *interactionsContent) hasMeaningfulContent() bool {
 		strings.TrimSpace(c.URL) != "" {
 		return true
 	}
+	if strings.TrimSpace(c.Signature) != "" ||
+		strings.TrimSpace(c.ThoughtSignature) != "" ||
+		strings.TrimSpace(c.ThoughtSignatureCamel) != "" {
+		return true
+	}
 	return false
 }
 
 type interactionsDelta struct {
-	Type      string               `json:"type"`
-	Text      string               `json:"text"`
-	Data      string               `json:"data"`
-	FileURI   string               `json:"file_uri"`
-	FileUri   string               `json:"fileUri"`
-	URL       string               `json:"url"`
-	Arguments json.RawMessage      `json:"arguments"`
-	Signature string               `json:"signature"`
-	Name      string               `json:"name"`
-	Content   *interactionsContent `json:"content"`
-	Result    json.RawMessage      `json:"result"`
+	Type                  string               `json:"type"`
+	Text                  string               `json:"text"`
+	Data                  string               `json:"data"`
+	FileURI               string               `json:"file_uri"`
+	FileUri               string               `json:"fileUri"`
+	URL                   string               `json:"url"`
+	Arguments             json.RawMessage      `json:"arguments"`
+	Signature             string               `json:"signature"`
+	ThoughtSignature      string               `json:"thought_signature"`
+	ThoughtSignatureCamel string               `json:"thoughtSignature"`
+	Name                  string               `json:"name"`
+	Content               *interactionsContent `json:"content"`
+	Result                json.RawMessage      `json:"result"`
 }
 
 func hasMeaningfulInteractionsArguments(raw json.RawMessage) bool {
@@ -1464,7 +1506,9 @@ func (a *emptyCompletionAccum) evalInteractions(data []byte) bool {
 		if chunk.Delta.Content != nil && chunk.Delta.Content.hasMeaningfulContent() {
 			a.hasContent = true
 		}
-		if strings.TrimSpace(chunk.Delta.Signature) != "" {
+		if strings.TrimSpace(chunk.Delta.Signature) != "" ||
+			strings.TrimSpace(chunk.Delta.ThoughtSignature) != "" ||
+			strings.TrimSpace(chunk.Delta.ThoughtSignatureCamel) != "" {
 			a.hasContent = true
 		}
 		if strings.TrimSpace(chunk.Delta.Name) != "" || hasMeaningfulInteractionsArguments(chunk.Delta.Arguments) {
@@ -1515,6 +1559,9 @@ func (a *emptyCompletionAccum) evalInteractionsSteps(steps []interactionsStep) {
 			if nonEmptyJSONPayload(step.Result) {
 				a.hasContent = true
 			}
+		}
+		if step.hasSignature() {
+			a.hasContent = true
 		}
 		for _, content := range step.Content {
 			if content.hasMeaningfulContent() {
@@ -1803,12 +1850,14 @@ func (s *streamBootstrapState) shouldForward() bool {
 }
 
 type streamErrorEnvelope struct {
-	Type     string               `json:"type"`
-	Error    json.RawMessage      `json:"error"`
-	Message  string               `json:"message"`
-	Code     json.RawMessage      `json:"code"`
-	Status   string               `json:"status"`
-	Response *streamErrorEnvelope `json:"response,omitempty"`
+	Type        string               `json:"type"`
+	EventType   string               `json:"event_type"`
+	Error       json.RawMessage      `json:"error"`
+	Message     string               `json:"message"`
+	Code        json.RawMessage      `json:"code"`
+	Status      string               `json:"status"`
+	Response    *streamErrorEnvelope `json:"response,omitempty"`
+	Interaction *streamErrorEnvelope `json:"interaction,omitempty"`
 }
 
 func inferHTTPStatus(typeStr, codeStr, statusStr string) int {
@@ -1855,7 +1904,35 @@ func inferHTTPStatus(typeStr, codeStr, statusStr string) int {
 	return 0
 }
 
+// isInteractionsFailureEnvelope reports whether an Interactions event carries a
+// provider failure. The failure detail is nested under "interaction", so without
+// this the stream is only marked blocked and the request never fails over.
+func isInteractionsFailureEnvelope(envelope streamErrorEnvelope) bool {
+	if strings.EqualFold(envelope.EventType, "interaction.failed") || strings.EqualFold(envelope.Type, "interaction.failed") {
+		return true
+	}
+	if envelope.Interaction == nil {
+		return false
+	}
+	if len(envelope.Interaction.Error) > 0 && !bytes.Equal(envelope.Interaction.Error, []byte("null")) {
+		return true
+	}
+	return strings.EqualFold(envelope.Interaction.Status, "failed")
+}
+
 func parseStreamErrorFromEnvelope(data []byte, envelope streamErrorEnvelope) *Error {
+	if envelope.Interaction != nil {
+		if (len(envelope.Error) == 0 || bytes.Equal(envelope.Error, []byte("null"))) && len(envelope.Interaction.Error) > 0 {
+			envelope.Error = envelope.Interaction.Error
+		}
+		if envelope.Message == "" {
+			envelope.Message = envelope.Interaction.Message
+		}
+		if len(envelope.Code) == 0 {
+			envelope.Code = envelope.Interaction.Code
+		}
+	}
+
 	if envelope.Response != nil {
 		if (len(envelope.Error) == 0 || bytes.Equal(envelope.Error, []byte("null"))) && len(envelope.Response.Error) > 0 {
 			envelope.Error = envelope.Response.Error
@@ -2011,6 +2088,8 @@ func evalProviderError(data []byte, sseEvent string) *Error {
 			if len(envelope.Error) > 0 && !bytes.Equal(envelope.Error, []byte("null")) {
 				isError = true
 			} else if strings.EqualFold(envelope.Type, "error") || strings.EqualFold(envelope.Type, "response.failed") {
+				isError = true
+			} else if isInteractionsFailureEnvelope(envelope) {
 				isError = true
 			} else if envelope.Response != nil {
 				if len(envelope.Response.Error) > 0 && !bytes.Equal(envelope.Response.Error, []byte("null")) {

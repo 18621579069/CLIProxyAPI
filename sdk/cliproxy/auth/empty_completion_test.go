@@ -33,8 +33,8 @@ type emptyCompletionTestExecutor struct {
 
 	// emptyPayload/contentPayload override the default first-auth empty payload
 	// and subsequent-auth content payload (used to exercise non-OpenAI formats).
-	emptyPayload         []byte
-	contentPayload       []byte
+	emptyPayload   []byte
+	contentPayload []byte
 
 	// emptyStreamPayload/contentStreamPayload override the default first-auth
 	// empty stream and subsequent-auth content stream (used to exercise
@@ -4787,7 +4787,6 @@ func TestStreamBootstrapDetectorInteractionsScaffoldAllowsFailover(t *testing.T)
 	})
 }
 
-
 func TestExecuteInteractionsMediaOutputNotRotated(t *testing.T) {
 	t.Run("step with inline media data", func(t *testing.T) {
 		executor := &emptyCompletionTestExecutor{
@@ -4938,5 +4937,164 @@ func TestStreamBootstrapDetectorInteractionsTerminalCompletedWithoutClose(t *tes
 	}
 	if len(buffered) != 3 {
 		t.Fatalf("len(buffered) = %d, want 3", len(buffered))
+	}
+}
+
+func TestEvalProviderErrorInteractionsNestedFailure(t *testing.T) {
+	cases := []struct {
+		name          string
+		payload       string
+		wantErr       bool
+		wantStatus    int
+		wantRetryable bool
+	}{
+		{
+			name:          "nested rate limit error",
+			payload:       `{"event_type":"interaction.failed","interaction":{"id":"int_1","status":"failed","error":{"code":429,"message":"Resource has been exhausted","status":"RESOURCE_EXHAUSTED"}}}`,
+			wantErr:       true,
+			wantStatus:    429,
+			wantRetryable: true,
+		},
+		{
+			name:          "nested invalid request stays non retryable",
+			payload:       `{"event_type":"interaction.failed","interaction":{"id":"int_1","status":"failed","error":{"code":400,"message":"invalid request","type":"invalid_request_error"}}}`,
+			wantErr:       true,
+			wantStatus:    400,
+			wantRetryable: false,
+		},
+		{
+			name:          "failed event without nested detail",
+			payload:       `{"event_type":"interaction.failed","interaction":{"id":"int_1","status":"failed"}}`,
+			wantErr:       true,
+			wantStatus:    502,
+			wantRetryable: true,
+		},
+		{
+			name:          "failed status without failed event type",
+			payload:       `{"event_type":"interaction.status_update","interaction":{"id":"int_1","status":"failed"}}`,
+			wantErr:       true,
+			wantStatus:    502,
+			wantRetryable: true,
+		},
+		{
+			name:    "completed interaction is not an error",
+			payload: `{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed","steps":[]}}`,
+			wantErr: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := evalProviderError([]byte(tc.payload), "")
+			if !tc.wantErr {
+				if got != nil {
+					t.Fatalf("evalProviderError() = %+v, want nil", got)
+				}
+				return
+			}
+			if got == nil {
+				t.Fatal("evalProviderError() = nil, want a classified provider error so the request can fail over")
+			}
+			if got.HTTPStatus != tc.wantStatus {
+				t.Fatalf("HTTPStatus = %d, want %d (err=%+v)", got.HTTPStatus, tc.wantStatus, got)
+			}
+			if got.Retryable != tc.wantRetryable {
+				t.Fatalf("Retryable = %v, want %v (err=%+v)", got.Retryable, tc.wantRetryable, got)
+			}
+		})
+	}
+}
+
+func TestReadStreamBootstrapInteractionsNestedFailureSurfacesProviderError(t *testing.T) {
+	createdChunk := []byte("event: interaction.created\ndata: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"int_1\",\"object\":\"interaction\",\"status\":\"in_progress\"}}\n\n")
+	failedChunk := []byte("event: interaction.failed\ndata: {\"event_type\":\"interaction.failed\",\"interaction\":{\"id\":\"int_1\",\"status\":\"failed\",\"error\":{\"code\":429,\"message\":\"Resource has been exhausted\",\"status\":\"RESOURCE_EXHAUSTED\"}}}\n\n")
+
+	ch := make(chan cliproxyexecutor.StreamChunk, 2)
+	ch <- cliproxyexecutor.StreamChunk{Payload: createdChunk}
+	ch <- cliproxyexecutor.StreamChunk{Payload: failedChunk}
+	close(ch)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+
+	_, _, err := readStreamBootstrap(ctx, ch)
+	if err == nil {
+		t.Fatal("readStreamBootstrap error = nil on nested interaction failure, want a provider error so the auth is rotated")
+	}
+	provErr, ok := err.(*Error)
+	if !ok {
+		t.Fatalf("readStreamBootstrap error type = %T, want *Error", err)
+	}
+	if provErr.HTTPStatus != 429 {
+		t.Fatalf("HTTPStatus = %d, want 429 (err=%+v)", provErr.HTTPStatus, provErr)
+	}
+	if !provErr.Retryable {
+		t.Fatalf("Retryable = false, want true (err=%+v)", provErr)
+	}
+}
+
+func TestStreamBootstrapDetectorInteractionsSignatureOnlyIsNotEmpty(t *testing.T) {
+	createdChunk := []byte("event: interaction.created\ndata: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"int_1\",\"object\":\"interaction\",\"status\":\"in_progress\"}}\n\n")
+	completedChunk := []byte("event: interaction.completed\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_1\",\"status\":\"completed\",\"usage\":{\"output_tokens\":0}}}\n\n")
+
+	cases := []struct {
+		name    string
+		payload string
+	}{
+		{
+			name:    "step level thought_signature",
+			payload: "event: step.stop\ndata: {\"event_type\":\"step.stop\",\"index\":0,\"step\":{\"type\":\"model_output\",\"thought_signature\":\"sig-step\"}}\n\n",
+		},
+		{
+			name:    "step level camelCase thoughtSignature",
+			payload: "event: step.stop\ndata: {\"event_type\":\"step.stop\",\"index\":0,\"step\":{\"type\":\"model_output\",\"thoughtSignature\":\"sig-camel\"}}\n\n",
+		},
+		{
+			name:    "step level signature",
+			payload: "event: step.stop\ndata: {\"event_type\":\"step.stop\",\"index\":0,\"step\":{\"type\":\"model_output\",\"signature\":\"sig-plain\"}}\n\n",
+		},
+		{
+			name:    "step level encrypted_content",
+			payload: "event: step.stop\ndata: {\"event_type\":\"step.stop\",\"index\":0,\"step\":{\"type\":\"model_output\",\"encrypted_content\":\"enc-blob\"}}\n\n",
+		},
+		{
+			name:    "step level extra_content google thought_signature",
+			payload: "event: step.stop\ndata: {\"event_type\":\"step.stop\",\"index\":0,\"step\":{\"type\":\"model_output\",\"extra_content\":{\"google\":{\"thought_signature\":\"sig-extra\"}}}}\n\n",
+		},
+		{
+			name:    "content level thought_signature",
+			payload: "event: step.stop\ndata: {\"event_type\":\"step.stop\",\"index\":0,\"step\":{\"type\":\"model_output\",\"content\":[{\"type\":\"thinking\",\"thought_signature\":\"sig-content\"}]}}\n\n",
+		},
+		{
+			name:    "delta level thought_signature",
+			payload: "event: step.delta\ndata: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"thinking\",\"thought_signature\":\"sig-delta\"}}\n\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var detector StreamBootstrapDetector
+			detector.Observe(createdChunk)
+			detector.Observe([]byte(tc.payload))
+			detector.Observe(completedChunk)
+
+			if detector.IsTerminalEmpty() {
+				t.Fatalf("IsTerminalEmpty() = true for a signature-carrying interaction, want false; signature would be dropped and the turn retried: %s", tc.payload)
+			}
+			if !detector.HasMeaningfulOutput() {
+				t.Fatalf("HasMeaningfulOutput() = false for a signature-carrying interaction, want true: %s", tc.payload)
+			}
+		})
+	}
+}
+
+func TestStreamBootstrapDetectorInteractionsWithoutSignatureStaysEmpty(t *testing.T) {
+	var detector StreamBootstrapDetector
+	detector.Observe([]byte("event: interaction.created\ndata: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"int_1\",\"object\":\"interaction\",\"status\":\"in_progress\"}}\n\n"))
+	detector.Observe([]byte("event: step.stop\ndata: {\"event_type\":\"step.stop\",\"index\":0,\"step\":{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"\"}]}}\n\n"))
+	detector.Observe([]byte("event: interaction.completed\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_1\",\"status\":\"completed\",\"usage\":{\"output_tokens\":0}}}\n\n"))
+
+	if !detector.IsTerminalEmpty() {
+		t.Fatal("IsTerminalEmpty() = false for a genuinely empty interaction, want true")
 	}
 }
