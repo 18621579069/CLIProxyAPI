@@ -567,6 +567,8 @@ var openAIResponseEventTypes = map[string]bool{
 	"response.web_search_call.searching":     true,
 	"response.web_search_call.completed":     true,
 	"error":                                  true,
+	"codex.rate_limits":                      true,
+	"codex.response.metadata":                true,
 }
 
 // emptyCompletionAccum accumulates the properties relevant to deciding whether
@@ -917,7 +919,8 @@ func (a *emptyCompletionAccum) evalOpenAIResponse(data []byte) bool {
 		if a.hasToolCalls || hasMeaningfulJSONArguments(chunk.Delta) || hasMeaningfulJSONArguments(chunk.Arguments) {
 			a.hasToolCalls = true
 		}
-	case "response.web_search_call.in_progress", "response.web_search_call.searching", "response.web_search_call.completed":
+	case "response.web_search_call.in_progress", "response.web_search_call.searching", "response.web_search_call.completed",
+		"codex.rate_limits", "codex.response.metadata":
 	}
 
 	a.evalOpenAIResponseRawOutput(chunk.Output)
@@ -1699,7 +1702,10 @@ func parseStreamErrorFromEnvelope(data []byte, envelope streamErrorEnvelope) *Er
 		code = envelope.Type
 	}
 
-	status := rawCodeInt
+	status := 0
+	if rawCodeInt >= 100 && rawCodeInt <= 599 {
+		status = rawCodeInt
+	}
 	statusStr := strings.TrimSpace(detail.Status)
 	if statusStr == "" {
 		statusStr = strings.TrimSpace(envelope.Status)
@@ -1776,33 +1782,115 @@ func evalProviderError(data []byte, sseEvent string) *Error {
 	return parseStreamErrorFromEnvelope(trimmed, envelope)
 }
 
-func detectStreamPayloadError(payload []byte) *Error {
-	trimmed := bytes.TrimSpace(payload)
-	if len(trimmed) == 0 {
+type streamPayloadErrorDetector struct {
+	pending      []byte
+	dataLines    [][]byte
+	currentEvent string
+	err          *Error
+}
+
+func (d *streamPayloadErrorDetector) Observe(chunk []byte) *Error {
+	if d.err != nil {
+		return d.err
+	}
+	if len(chunk) == 0 {
 		return nil
 	}
-	if isSSEPayload(trimmed) {
-		var currentEvent string
-		for _, line := range bytes.Split(trimmed, []byte("\n")) {
-			line = bytes.TrimSpace(line)
-			if len(line) == 0 {
-				currentEvent = ""
-				continue
+	d.pending = append(d.pending, chunk...)
+	for {
+		newline := bytes.IndexByte(d.pending, '\n')
+		if newline < 0 {
+			break
+		}
+		line := bytes.TrimSpace(d.pending[:newline])
+		d.pending = d.pending[newline+1:]
+		if len(line) == 0 {
+			d.flushData()
+			if d.err != nil {
+				return d.err
 			}
-			if bytes.HasPrefix(line, []byte("event:")) {
-				currentEvent = strings.TrimSpace(string(bytes.TrimPrefix(line, []byte("event:"))))
-				continue
-			}
-			if bytes.HasPrefix(line, []byte("data:")) {
-				data := parseSSEDataLine(line)
-				if err := evalProviderError(data, currentEvent); err != nil {
-					return err
-				}
+			continue
+		}
+		d.processLine(line)
+		if d.err != nil {
+			return d.err
+		}
+	}
+	trimmed := bytes.TrimSpace(d.pending)
+	if len(trimmed) > 0 && !isSSEPrefix(trimmed) && !couldBeSSEPrefix(trimmed) {
+		if classifyJSONBuffer(trimmed) == jsonBufComplete {
+			if err := evalProviderError(trimmed, ""); err != nil {
+				d.err = err
+				d.pending = d.pending[:0]
+				return d.err
 			}
 		}
-		return nil
 	}
-	return evalProviderError(trimmed, "")
+	return d.err
+}
+
+func (d *streamPayloadErrorDetector) processLine(line []byte) {
+	switch {
+	case bytes.HasPrefix(line, []byte("event:")):
+		d.currentEvent = strings.TrimSpace(string(bytes.TrimPrefix(line, []byte("event:"))))
+	case bytes.Equal(line, []byte("event")):
+	case bytes.HasPrefix(line, []byte("id:")), bytes.HasPrefix(line, []byte("retry:")), bytes.HasPrefix(line, []byte(":")):
+	case bytes.Equal(line, []byte("id")), bytes.Equal(line, []byte("retry")):
+	case bytes.HasPrefix(line, []byte("data:")):
+		d.dataLines = append(d.dataLines, parseSSEDataLine(line))
+	case bytes.Equal(line, []byte("data")):
+		d.dataLines = append(d.dataLines, []byte(""))
+	case bytes.HasPrefix(line, []byte("{")), bytes.HasPrefix(line, []byte("[")):
+		d.dataLines = append(d.dataLines, line)
+	default:
+		if classify := classifyJSONBuffer(line); classify == jsonBufComplete {
+			if err := evalProviderError(line, ""); err != nil {
+				d.err = err
+			}
+		}
+	}
+}
+
+func (d *streamPayloadErrorDetector) flushData() {
+	if len(d.dataLines) == 0 {
+		return
+	}
+	data := bytes.Join(d.dataLines, []byte("\n"))
+	currentEvent := d.currentEvent
+	d.dataLines = nil
+	d.currentEvent = ""
+	if bytes.Equal(data, []byte("[DONE]")) {
+		return
+	}
+	if len(data) == 0 {
+		return
+	}
+	if err := evalProviderError(data, currentEvent); err != nil {
+		d.err = err
+	}
+}
+
+func (d *streamPayloadErrorDetector) Finish() *Error {
+	if d.err != nil {
+		return d.err
+	}
+	if len(d.pending) > 0 {
+		trimmed := bytes.TrimSpace(d.pending)
+		d.pending = d.pending[:0]
+		if len(trimmed) > 0 {
+			d.processLine(trimmed)
+		}
+	}
+	d.flushData()
+	return d.err
+}
+
+func detectStreamPayloadError(payload []byte) *Error {
+	var d streamPayloadErrorDetector
+	if err := d.Observe(payload); err != nil {
+		return err
+	}
+	return d.Finish()
 }
 
 type jsonBufferStatus int

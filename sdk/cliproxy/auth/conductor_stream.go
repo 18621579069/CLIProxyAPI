@@ -192,6 +192,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 			}
 		}
 		var failed bool
+		var errorDetector streamPayloadErrorDetector
 		forward := true
 		var rewriter *StreamRewriter
 		if aliasResult.ForceMapping && strings.TrimSpace(aliasResult.OriginalAlias) != "" {
@@ -209,7 +210,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 				m.recordExecutionResult(ctx, result, auth, ephemeralResult)
 			}
 			if !failed && len(chunk.Payload) > 0 {
-				if streamErr := detectStreamPayloadError(chunk.Payload); streamErr != nil {
+				if streamErr := errorDetector.Observe(chunk.Payload); streamErr != nil {
 					failed = true
 					entry := logEntryWithRequestID(ctx)
 					warnLogUpstreamFailure(ctx, entry, provider, resultModel, auth, time.Since(streamStart), streamErr)
@@ -272,6 +273,18 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 			tailChunk := cliproxyexecutor.StreamChunk{Payload: tail}
 			if !emit(tailChunk) {
 				return
+			}
+		}
+		if !failed {
+			if streamErr := errorDetector.Finish(); streamErr != nil {
+				failed = true
+				entry := logEntryWithRequestID(ctx)
+				warnLogUpstreamFailure(ctx, entry, provider, resultModel, auth, time.Since(streamStart), streamErr)
+				rerr := resultErrorFromError(streamErr)
+				action, okAction := matchRequestScopedErrorAction(auth, streamErr, m.runtimeConfigSnapshot())
+				result := Result{AuthID: auth.ID, Provider: provider, Model: resultModel, Success: false, Error: rerr, Options: opts}
+				applyRequestScopedActionToResult(action, okAction, &result)
+				m.recordExecutionResult(ctx, result, auth, ephemeralResult)
 			}
 		}
 		if !failed && (ephemeralResult || claudeOAuthRequestCancellation(ctx, auth, nil) == nil) {

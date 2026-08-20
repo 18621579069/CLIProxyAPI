@@ -1880,6 +1880,99 @@ func TestExecuteStreamMidStreamInStreamErrorMarksAuthFailed(t *testing.T) {
 	_ = ids
 }
 
+func TestParseStreamErrorGRPCStatusCodeFallback(t *testing.T) {
+	payload := []byte(`{"error":{"code":8,"status":"RESOURCE_EXHAUSTED"}}`)
+	err := evalProviderError(payload, "")
+	if err == nil {
+		t.Fatal("evalProviderError() returned nil, want error")
+	}
+	if err.HTTPStatus != http.StatusTooManyRequests {
+		t.Fatalf("err.HTTPStatus = %d, want %d (RESOURCE_EXHAUSTED fallback)", err.HTTPStatus, http.StatusTooManyRequests)
+	}
+}
+
+func TestStreamSplitSSEEventAndDataAcrossChunksDetectsError(t *testing.T) {
+	midStreamPayload := [][]byte{
+		[]byte("data: {\"choices\":[{\"delta\":{\"content\":\"valid prefix content\"}}]}\n\n"),
+		[]byte("event: error\n\n"),
+		[]byte("data: {\"message\":\"overloaded\"}\n\n"),
+	}
+	executor := &emptyCompletionTestExecutor{
+		streamPayloads:       map[string][][]byte{},
+		streamCalls:          map[string]int{},
+		contentStreamPayload: midStreamPayload,
+	}
+	manager, ids, model, capture := newEmptyCompletionTestManager(t, executor)
+
+	stream, err := manager.ExecuteStream(context.Background(), []string{"claude"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
+	if err != nil {
+		t.Fatalf("ExecuteStream() unexpected error = %v", err)
+	}
+	if stream == nil {
+		t.Fatal("ExecuteStream() returned nil stream")
+	}
+
+	for range stream.Chunks {
+	}
+
+	results := capture.Results()
+	if len(results) == 0 {
+		t.Fatal("expected execution results, got 0")
+	}
+	for _, res := range results {
+		if res.Success {
+			t.Fatalf("recorded execution result with Success = true for split SSE error: %+v", res)
+		}
+	}
+
+	_ = ids
+}
+
+func TestStreamBootstrapDetectorCodexHandshakeMetadataThenError(t *testing.T) {
+	rateLimitsFrame := []byte("data: {\"type\":\"codex.rate_limits\",\"rate_limits\":{\"requests_remaining\":100}}\n\n")
+	metadataFrame := []byte("data: {\"type\":\"codex.response.metadata\",\"session_id\":\"sess_123\"}\n\n")
+
+	t.Run("handshake metadata frames do not commit stream and allow failover on subsequent error", func(t *testing.T) {
+		var detector StreamBootstrapDetector
+		if detector.Observe(rateLimitsFrame) {
+			t.Fatal("Observe(codex.rate_limits) = true, want false (handshake only)")
+		}
+		if detector.Observe(metadataFrame) {
+			t.Fatal("Observe(codex.response.metadata) = true, want false (handshake only)")
+		}
+		if detector.HasMeaningfulOutput() {
+			t.Fatal("HasMeaningfulOutput() = true for handshake frames, want false")
+		}
+
+		executor := &emptyCompletionTestExecutor{
+			streamPayloads: map[string][][]byte{},
+			streamCalls:    map[string]int{},
+			emptyStreamPayload: [][]byte{
+				rateLimitsFrame,
+				metadataFrame,
+				[]byte("data: {\"type\":\"error\",\"error\":{\"code\":\"overloaded_error\",\"message\":\"Server overloaded\"}}\n\n"),
+			},
+			contentStreamPayload: [][]byte{
+				[]byte("data: {\"choices\":[{\"delta\":{\"content\":\"rotated response\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
+			},
+		}
+		manager, ids, model, capture := newEmptyCompletionTestManager(t, executor)
+
+		stream, err := manager.ExecuteStream(context.Background(), []string{"claude"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
+		if err != nil {
+			t.Fatalf("ExecuteStream() error = %v", err)
+		}
+		if stream == nil {
+			t.Fatal("ExecuteStream() returned nil stream")
+		}
+		var got strings.Builder
+		for chunk := range stream.Chunks {
+			got.Write(chunk.Payload)
+		}
+		assertRotatesToContent(t, ids, executor.firstStream, got.String(), "rotated response", capture)
+	})
+}
+
 // assertRotatesToContent verifies that an empty-completion from the first-picked
 // auth rotates to the other auth, which then succeeds with the given content.
 func assertRotatesToContent(t *testing.T, ids []string, emptyFirst, gotPayload, wantSubstr string, capture *resultCaptureHook) {
