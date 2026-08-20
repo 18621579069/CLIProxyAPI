@@ -1752,6 +1752,80 @@ func TestExecuteStreamInStreamUnknownJSONForwardedNotRotated(t *testing.T) {
 	}
 }
 
+func TestExecuteStreamInStreamResponseFailedNestedErrorRotatesAuth(t *testing.T) {
+	executor := &emptyCompletionTestExecutor{
+		streamPayloads: map[string][][]byte{},
+		streamCalls:    map[string]int{},
+		emptyStreamPayload: [][]byte{
+			[]byte("data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_123\",\"status\":\"failed\",\"error\":{\"type\":\"server_error\",\"code\":\"rate_limit_exceeded\",\"message\":\"Rate limit reached\"}}}\n\n"),
+		},
+		contentStreamPayload: [][]byte{
+			[]byte("data: {\"choices\":[{\"delta\":{\"content\":\"rotated response\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
+		},
+	}
+	manager, ids, model, capture := newEmptyCompletionTestManager(t, executor)
+
+	stream, err := manager.ExecuteStream(context.Background(), []string{"claude"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
+	if err != nil {
+		t.Fatalf("ExecuteStream() error = %v", err)
+	}
+	if stream == nil {
+		t.Fatal("ExecuteStream() returned nil stream")
+	}
+	var got strings.Builder
+	for chunk := range stream.Chunks {
+		got.Write(chunk.Payload)
+	}
+	assertRotatesToContent(t, ids, executor.firstStream, got.String(), "rotated response", capture)
+
+	if auth, ok := manager.GetByID(executor.firstStream); ok && auth != nil {
+		if !auth.Unavailable && auth.NextRetryAfter.IsZero() && !auth.Quota.Exceeded {
+			t.Fatalf("auth %q was not marked unavailable or quota exceeded after response.failed error", executor.firstStream)
+		}
+	}
+}
+
+func TestStreamBootstrapDetectorWebSearchProgressEvents(t *testing.T) {
+	progressInProgress := []byte("data: {\"type\":\"response.web_search_call.in_progress\",\"item_id\":\"ws_123\"}\n\n")
+	progressSearching := []byte("data: {\"type\":\"response.web_search_call.searching\",\"item_id\":\"ws_123\"}\n\n")
+	progressCompleted := []byte("data: {\"type\":\"response.web_search_call.completed\",\"item_id\":\"ws_123\"}\n\n")
+
+	t.Run("web_search_call progress events do not flush bootstrap and allow failover on subsequent error", func(t *testing.T) {
+		var detector StreamBootstrapDetector
+		if detector.Observe(progressInProgress) {
+			t.Fatal("Observe(in_progress) = true, want false (scaffold only)")
+		}
+		if detector.Observe(progressSearching) {
+			t.Fatal("Observe(searching) = true, want false (scaffold only)")
+		}
+		if detector.Observe(progressCompleted) {
+			t.Fatal("Observe(completed) = true, want false (scaffold only)")
+		}
+		if detector.HasMeaningfulOutput() {
+			t.Fatal("HasMeaningfulOutput() = true for progress frames, want false")
+		}
+
+		errUpstream := errors.New("upstream failed after web_search_call progress")
+		ch := make(chan cliproxyexecutor.StreamChunk, 4)
+		ch <- cliproxyexecutor.StreamChunk{Payload: progressInProgress}
+		ch <- cliproxyexecutor.StreamChunk{Payload: progressSearching}
+		ch <- cliproxyexecutor.StreamChunk{Payload: progressCompleted}
+		ch <- cliproxyexecutor.StreamChunk{Err: errUpstream}
+		close(ch)
+
+		buffered, closed, err := readStreamBootstrap(context.Background(), ch)
+		if !errors.Is(err, errUpstream) {
+			t.Fatalf("readStreamBootstrap error = %v, want %v", err, errUpstream)
+		}
+		if len(buffered) != 0 {
+			t.Fatalf("readStreamBootstrap buffered = %d, want 0 on failover", len(buffered))
+		}
+		if closed {
+			t.Fatal("readStreamBootstrap closed = true, want false")
+		}
+	})
+}
+
 func TestExecuteStreamMidStreamInStreamErrorMarksAuthFailed(t *testing.T) {
 	midStreamPayload := [][]byte{
 		[]byte("data: {\"choices\":[{\"delta\":{\"content\":\"valid prefix content\"}}]}\n\n"),

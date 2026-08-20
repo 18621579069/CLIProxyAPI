@@ -1660,6 +1660,18 @@ func TestParseXAIWebsocketBareErrorFreeUsageExhaustedSetsRetryAfter(t *testing.T
 	}
 }
 
+func TestParseXAIWebsocketResponseFailedNestedError(t *testing.T) {
+	payload := []byte(`{"type":"response.failed","response":{"id":"resp_1","status":"failed","error":{"type":"overloaded_error","code":"overloaded_error","message":"Overloaded"}}}`)
+	err, ok := parseXAIWebsocketError(payload)
+	if !ok {
+		t.Fatal("expected response.failed with response.error to be recognized as xAI websocket error")
+	}
+	status, okStatus := err.(interface{ StatusCode() int })
+	if !okStatus || status.StatusCode() != http.StatusServiceUnavailable {
+		t.Fatalf("status = %#v, want 503", err)
+	}
+}
+
 func TestXAIWebsocketsExecuteStreamStopsOnBareErrorPayload(t *testing.T) {
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	releaseServer := make(chan struct{})

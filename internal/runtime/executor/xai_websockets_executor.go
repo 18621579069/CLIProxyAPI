@@ -794,7 +794,7 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 					continue
 				}
 				eventType := gjson.GetBytes(payload, "type").String()
-				isTerminalEvent := eventType == "response.completed" || eventType == "response.done" || eventType == "error"
+				isTerminalEvent := eventType == "response.completed" || eventType == "response.done" || eventType == "response.failed" || eventType == "response.incomplete" || eventType == "error"
 				warmupCompletedPayload := []byte(nil)
 				switch eventType {
 				case "response.created":
@@ -881,7 +881,7 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 					}
 					return
 				}
-				if eventType == "response.completed" || eventType == "response.done" {
+				if eventType == "response.completed" || eventType == "response.done" || eventType == "response.failed" || eventType == "response.incomplete" || eventType == "error" {
 					return
 				}
 			}
@@ -1021,7 +1021,16 @@ func parseXAIWebsocketError(payload []byte) (error, bool) {
 		}
 		return wsErr, true
 	}
-	if len(payload) == 0 || !gjson.GetBytes(payload, "error").Exists() {
+	if len(payload) == 0 {
+		return nil, false
+	}
+	typeStr := strings.TrimSpace(gjson.GetBytes(payload, "type").String())
+	errNode := gjson.GetBytes(payload, "error")
+	if !errNode.Exists() && gjson.GetBytes(payload, "response.error").Exists() {
+		errNode = gjson.GetBytes(payload, "response.error")
+	}
+	responseStatus := strings.TrimSpace(gjson.GetBytes(payload, "response.status").String())
+	if !errNode.Exists() && typeStr != "error" && typeStr != "response.failed" && responseStatus != "failed" {
 		return nil, false
 	}
 	status := int(gjson.GetBytes(payload, "status").Int())
@@ -1029,19 +1038,22 @@ func parseXAIWebsocketError(payload []byte) (error, bool) {
 		status = int(gjson.GetBytes(payload, "status_code").Int())
 	}
 	if status <= 0 {
+		status = int(gjson.GetBytes(payload, "response.status_code").Int())
+	}
+	if status <= 0 {
 		status = xaiBareWebsocketErrorStatus(payload)
 	}
 	out := []byte(`{}`)
 	out, _ = sjson.SetBytes(out, "type", "error")
 	out, _ = sjson.SetBytes(out, "status", status)
-	if errNode := gjson.GetBytes(payload, "error"); errNode.Exists() {
+	if errNode.Exists() {
 		out, _ = sjson.SetRawBytes(out, "error", []byte(errNode.Raw))
 	}
 	return xaiStatusErr(status, out), true
 }
 
 func xaiBareWebsocketErrorStatus(payload []byte) int {
-	for _, path := range []string{"error.code", "error.status", "code"} {
+	for _, path := range []string{"error.code", "error.status", "code", "response.error.code", "response.error.status"} {
 		raw := strings.TrimSpace(gjson.GetBytes(payload, path).String())
 		if raw == "" {
 			continue
@@ -1050,8 +1062,34 @@ func xaiBareWebsocketErrorStatus(payload []byte) int {
 		if errAtoi == nil && status > 0 {
 			return status
 		}
+		switch strings.ToLower(raw) {
+		case "overloaded_error", "overloaded":
+			return http.StatusServiceUnavailable
+		case "rate_limit_error", "rate_limit_exceeded", "insufficient_quota", "quota_exceeded":
+			return http.StatusTooManyRequests
+		case "authentication_error", "invalid_api_key", "unauthorized":
+			return http.StatusUnauthorized
+		case "permission_error", "forbidden":
+			return http.StatusForbidden
+		}
+	}
+	for _, path := range []string{"error.type", "response.error.type"} {
+		raw := strings.TrimSpace(gjson.GetBytes(payload, path).String())
+		switch strings.ToLower(raw) {
+		case "overloaded_error", "overloaded":
+			return http.StatusServiceUnavailable
+		case "rate_limit_error", "rate_limit_exceeded", "insufficient_quota", "quota_exceeded":
+			return http.StatusTooManyRequests
+		case "authentication_error", "invalid_api_key", "unauthorized":
+			return http.StatusUnauthorized
+		case "permission_error", "forbidden":
+			return http.StatusForbidden
+		}
 	}
 	message := strings.TrimSpace(gjson.GetBytes(payload, "error.message").String())
+	if message == "" {
+		message = strings.TrimSpace(gjson.GetBytes(payload, "response.error.message").String())
+	}
 	if strings.Contains(message, `"code":"400"`) || strings.Contains(message, "Request validation error") {
 		return http.StatusBadRequest
 	}

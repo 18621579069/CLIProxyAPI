@@ -563,6 +563,9 @@ var openAIResponseEventTypes = map[string]bool{
 	"response.reasoning_text.done":           true,
 	"response.function_call_arguments.delta": true,
 	"response.function_call_arguments.done":  true,
+	"response.web_search_call.in_progress":   true,
+	"response.web_search_call.searching":     true,
+	"response.web_search_call.completed":     true,
 	"error":                                  true,
 }
 
@@ -598,6 +601,8 @@ func (a *emptyCompletionAccum) evalJSON(data []byte) bool {
 	for _, v := range values {
 		if evalProviderError(v, "") != nil {
 			recognized = true
+			a.blocked = true
+			a.terminal = true
 		} else if a.evalOpenAI(v) || a.evalClaude(v) || a.evalOpenAIResponse(v) || a.evalGemini(v) {
 			recognized = true
 		} else {
@@ -912,6 +917,7 @@ func (a *emptyCompletionAccum) evalOpenAIResponse(data []byte) bool {
 		if a.hasToolCalls || hasMeaningfulJSONArguments(chunk.Delta) || hasMeaningfulJSONArguments(chunk.Arguments) {
 			a.hasToolCalls = true
 		}
+	case "response.web_search_call.in_progress", "response.web_search_call.searching", "response.web_search_call.completed":
 	}
 
 	a.evalOpenAIResponseRawOutput(chunk.Output)
@@ -1547,11 +1553,12 @@ func (s *streamBootstrapState) shouldForward() bool {
 }
 
 type streamErrorEnvelope struct {
-	Type    string          `json:"type"`
-	Error   json.RawMessage `json:"error"`
-	Message string          `json:"message"`
-	Code    json.RawMessage `json:"code"`
-	Status  string          `json:"status"`
+	Type     string               `json:"type"`
+	Error    json.RawMessage      `json:"error"`
+	Message  string               `json:"message"`
+	Code     json.RawMessage      `json:"code"`
+	Status   string               `json:"status"`
+	Response *streamErrorEnvelope `json:"response,omitempty"`
 }
 
 func inferHTTPStatus(typeStr, codeStr, statusStr string) int {
@@ -1599,6 +1606,24 @@ func inferHTTPStatus(typeStr, codeStr, statusStr string) int {
 }
 
 func parseStreamErrorFromEnvelope(data []byte, envelope streamErrorEnvelope) *Error {
+	if envelope.Response != nil {
+		if (len(envelope.Error) == 0 || bytes.Equal(envelope.Error, []byte("null"))) && len(envelope.Response.Error) > 0 {
+			envelope.Error = envelope.Response.Error
+		}
+		if envelope.Message == "" {
+			envelope.Message = envelope.Response.Message
+		}
+		if len(envelope.Code) == 0 {
+			envelope.Code = envelope.Response.Code
+		}
+		if envelope.Status == "" {
+			envelope.Status = envelope.Response.Status
+		}
+		if (envelope.Type == "" || strings.EqualFold(envelope.Type, "response.failed")) && envelope.Response.Type != "" {
+			envelope.Type = envelope.Response.Type
+		}
+	}
+
 	var detail struct {
 		Message string          `json:"message"`
 		Type    string          `json:"type"`
@@ -1732,8 +1757,14 @@ func evalProviderError(data []byte, sseEvent string) *Error {
 		if err := json.Unmarshal(trimmed, &envelope); err == nil {
 			if len(envelope.Error) > 0 && !bytes.Equal(envelope.Error, []byte("null")) {
 				isError = true
-			} else if strings.EqualFold(envelope.Type, "error") {
+			} else if strings.EqualFold(envelope.Type, "error") || strings.EqualFold(envelope.Type, "response.failed") {
 				isError = true
+			} else if envelope.Response != nil {
+				if len(envelope.Response.Error) > 0 && !bytes.Equal(envelope.Response.Error, []byte("null")) {
+					isError = true
+				} else if strings.EqualFold(envelope.Response.Type, "error") || strings.EqualFold(envelope.Response.Status, "failed") {
+					isError = true
+				}
 			}
 		}
 	}
