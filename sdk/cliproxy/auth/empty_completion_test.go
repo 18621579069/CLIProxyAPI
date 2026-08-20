@@ -1752,6 +1752,60 @@ func TestExecuteStreamInStreamUnknownJSONForwardedNotRotated(t *testing.T) {
 	}
 }
 
+func TestExecuteStreamMidStreamInStreamErrorMarksAuthFailed(t *testing.T) {
+	midStreamPayload := [][]byte{
+		[]byte("data: {\"choices\":[{\"delta\":{\"content\":\"valid prefix content\"}}]}\n\n"),
+		[]byte("data: {\"error\":{\"code\":429,\"message\":\"Resource exhausted mid-stream\",\"status\":\"RESOURCE_EXHAUSTED\"}}\n\n"),
+	}
+	executor := &emptyCompletionTestExecutor{
+		streamPayloads:       map[string][][]byte{},
+		streamCalls:          map[string]int{},
+		contentStreamPayload: midStreamPayload,
+	}
+	manager, ids, model, capture := newEmptyCompletionTestManager(t, executor)
+
+	stream, err := manager.ExecuteStream(context.Background(), []string{"claude"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
+	if err != nil {
+		t.Fatalf("ExecuteStream() unexpected error = %v", err)
+	}
+	if stream == nil {
+		t.Fatal("ExecuteStream() returned nil stream")
+	}
+
+	var got strings.Builder
+	for chunk := range stream.Chunks {
+		got.Write(chunk.Payload)
+	}
+
+	payloadStr := got.String()
+	if !strings.Contains(payloadStr, "valid prefix content") {
+		t.Fatalf("stream payload missing prefix content, got: %q", payloadStr)
+	}
+	if !strings.Contains(payloadStr, "Resource exhausted mid-stream") {
+		t.Fatalf("stream payload missing mid-stream error, got: %q", payloadStr)
+	}
+
+	results := capture.Results()
+	if len(results) == 0 {
+		t.Fatal("expected at least 1 execution result recorded, got 0")
+	}
+
+	hasFailed := false
+	for _, res := range results {
+		if res.Success {
+			t.Fatalf("recorded execution result with Success = true for mid-stream error: %+v", res)
+		}
+		if !res.Success {
+			hasFailed = true
+		}
+	}
+	if !hasFailed {
+		t.Fatal("expected execution result with Success = false, none found")
+	}
+
+	_ = ids
+}
+
 // assertRotatesToContent verifies that an empty-completion from the first-picked
 // auth rotates to the other auth, which then succeeds with the given content.
 func assertRotatesToContent(t *testing.T, ids []string, emptyFirst, gotPayload, wantSubstr string, capture *resultCaptureHook) {

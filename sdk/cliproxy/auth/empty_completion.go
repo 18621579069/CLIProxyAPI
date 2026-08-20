@@ -1546,52 +1546,59 @@ func (s *streamBootstrapState) shouldForward() bool {
 	return s.acc.hasContent || s.acc.hasToolCalls || s.acc.blocked || (s.acc.sawUsage && s.acc.completionTokens > 0) || s.acc.sawUnknownData || (!s.acc.recognized && !s.sawSSE)
 }
 
-func evalProviderError(data []byte, sseEvent string) *Error {
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 {
-		return nil
-	}
-
-	if strings.EqualFold(sseEvent, "error") {
-		return parseStreamErrorDetails(trimmed, sseEvent)
-	}
-
-	if !bytes.HasPrefix(trimmed, []byte("{")) {
-		return nil
-	}
-
-	var envelope struct {
-		Type    string          `json:"type"`
-		Error   json.RawMessage `json:"error"`
-		Message string          `json:"message"`
-		Code    json.RawMessage `json:"code"`
-		Status  string          `json:"status"`
-	}
-	if err := json.Unmarshal(trimmed, &envelope); err != nil {
-		return nil
-	}
-
-	isError := false
-	if len(envelope.Error) > 0 && !bytes.Equal(envelope.Error, []byte("null")) {
-		isError = true
-	} else if strings.EqualFold(envelope.Type, "error") {
-		isError = true
-	}
-
-	if !isError {
-		return nil
-	}
-
-	return parseStreamErrorFromEnvelope(trimmed, envelope, sseEvent)
-}
-
-func parseStreamErrorFromEnvelope(data []byte, envelope struct {
+type streamErrorEnvelope struct {
 	Type    string          `json:"type"`
 	Error   json.RawMessage `json:"error"`
 	Message string          `json:"message"`
 	Code    json.RawMessage `json:"code"`
 	Status  string          `json:"status"`
-}, sseEvent string) *Error {
+}
+
+func inferHTTPStatus(typeStr, codeStr, statusStr string) int {
+	if statusStr != "" {
+		switch strings.ToUpper(strings.TrimSpace(statusStr)) {
+		case "RESOURCE_EXHAUSTED":
+			return http.StatusTooManyRequests
+		case "UNAUTHENTICATED":
+			return http.StatusUnauthorized
+		case "PERMISSION_DENIED":
+			return http.StatusForbidden
+		case "UNAVAILABLE":
+			return http.StatusServiceUnavailable
+		case "DEADLINE_EXCEEDED":
+			return http.StatusGatewayTimeout
+		case "INTERNAL":
+			return http.StatusInternalServerError
+		case "INVALID_ARGUMENT", "FAILED_PRECONDITION":
+			return http.StatusBadRequest
+		case "NOT_FOUND":
+			return http.StatusNotFound
+		case "ALREADY_EXISTS":
+			return http.StatusConflict
+		}
+	}
+	for _, s := range []string{typeStr, codeStr} {
+		switch strings.ToLower(strings.TrimSpace(s)) {
+		case "overloaded_error", "overloaded":
+			return http.StatusServiceUnavailable
+		case "rate_limit_error", "rate_limit_exceeded", "insufficient_quota", "quota_exceeded", "requests":
+			return http.StatusTooManyRequests
+		case "authentication_error", "invalid_api_key", "unauthorized":
+			return http.StatusUnauthorized
+		case "permission_error", "forbidden":
+			return http.StatusForbidden
+		case "not_found_error":
+			return http.StatusNotFound
+		case "invalid_request_error", "bad_request_error", "invalid_prompt", "cyber_policy", "context_length_exceeded":
+			return http.StatusBadRequest
+		case "api_error", "internal_server_error":
+			return http.StatusInternalServerError
+		}
+	}
+	return 0
+}
+
+func parseStreamErrorFromEnvelope(data []byte, envelope streamErrorEnvelope) *Error {
 	var detail struct {
 		Message string          `json:"message"`
 		Type    string          `json:"type"`
@@ -1621,6 +1628,9 @@ func parseStreamErrorFromEnvelope(data []byte, envelope struct {
 	}
 	if message == "" && detail.Status != "" {
 		message = detail.Status
+	}
+	if message == "" && len(data) > 0 && !bytes.HasPrefix(data, []byte("{")) {
+		message = string(data)
 	}
 	if message == "" {
 		message = "upstream stream error"
@@ -1664,80 +1674,18 @@ func parseStreamErrorFromEnvelope(data []byte, envelope struct {
 		code = envelope.Type
 	}
 
-	status := 0
-	if rawCodeInt > 0 {
-		status = rawCodeInt
-	}
-
+	status := rawCodeInt
 	statusStr := strings.TrimSpace(detail.Status)
 	if statusStr == "" {
 		statusStr = strings.TrimSpace(envelope.Status)
 	}
-
-	if status == 0 && statusStr != "" {
-		switch strings.ToUpper(statusStr) {
-		case "RESOURCE_EXHAUSTED":
-			status = http.StatusTooManyRequests
-		case "UNAUTHENTICATED":
-			status = http.StatusUnauthorized
-		case "PERMISSION_DENIED":
-			status = http.StatusForbidden
-		case "UNAVAILABLE":
-			status = http.StatusServiceUnavailable
-		case "DEADLINE_EXCEEDED":
-			status = http.StatusGatewayTimeout
-		case "INTERNAL":
-			status = http.StatusInternalServerError
-		case "INVALID_ARGUMENT", "FAILED_PRECONDITION":
-			status = http.StatusBadRequest
-		case "NOT_FOUND":
-			status = http.StatusNotFound
-		case "ALREADY_EXISTS":
-			status = http.StatusConflict
-		}
-	}
-
 	typeStr := strings.TrimSpace(detail.Type)
 	if typeStr == "" {
 		typeStr = strings.TrimSpace(envelope.Type)
 	}
 
-	if status == 0 && typeStr != "" {
-		switch strings.ToLower(typeStr) {
-		case "overloaded_error", "overloaded":
-			status = http.StatusServiceUnavailable
-		case "rate_limit_error", "rate_limit_exceeded", "insufficient_quota", "quota_exceeded", "requests":
-			status = http.StatusTooManyRequests
-		case "authentication_error", "invalid_api_key", "unauthorized":
-			status = http.StatusUnauthorized
-		case "permission_error", "forbidden":
-			status = http.StatusForbidden
-		case "not_found_error":
-			status = http.StatusNotFound
-		case "invalid_request_error", "bad_request_error", "invalid_prompt":
-			status = http.StatusBadRequest
-		case "api_error", "internal_server_error":
-			status = http.StatusInternalServerError
-		}
-	}
-
-	if status == 0 && code != "" {
-		switch strings.ToLower(code) {
-		case "overloaded_error", "overloaded":
-			status = http.StatusServiceUnavailable
-		case "rate_limit_error", "rate_limit_exceeded", "insufficient_quota", "quota_exceeded":
-			status = http.StatusTooManyRequests
-		case "authentication_error", "invalid_api_key", "unauthorized":
-			status = http.StatusUnauthorized
-		case "permission_error", "forbidden":
-			status = http.StatusForbidden
-		case "not_found_error":
-			status = http.StatusNotFound
-		case "invalid_request_error", "bad_request_error", "invalid_prompt", "cyber_policy", "context_length_exceeded":
-			status = http.StatusBadRequest
-		case "api_error", "internal_server_error":
-			status = http.StatusInternalServerError
-		}
+	if status == 0 {
+		status = inferHTTPStatus(typeStr, code, statusStr)
 	}
 
 	if status == 0 {
@@ -1771,48 +1719,30 @@ func parseStreamErrorFromEnvelope(data []byte, envelope struct {
 	return err
 }
 
-func parseStreamErrorDetails(data []byte, sseEvent string) *Error {
+func evalProviderError(data []byte, sseEvent string) *Error {
 	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return nil
+	}
+
+	var envelope streamErrorEnvelope
+	isError := strings.EqualFold(sseEvent, "error")
+
 	if bytes.HasPrefix(trimmed, []byte("{")) {
-		var envelope struct {
-			Type    string          `json:"type"`
-			Error   json.RawMessage `json:"error"`
-			Message string          `json:"message"`
-			Code    json.RawMessage `json:"code"`
-			Status  string          `json:"status"`
-		}
 		if err := json.Unmarshal(trimmed, &envelope); err == nil {
-			return parseStreamErrorFromEnvelope(trimmed, envelope, sseEvent)
+			if len(envelope.Error) > 0 && !bytes.Equal(envelope.Error, []byte("null")) {
+				isError = true
+			} else if strings.EqualFold(envelope.Type, "error") {
+				isError = true
+			}
 		}
 	}
-	msg := string(trimmed)
-	if msg == "" {
-		msg = "upstream stream error"
+
+	if !isError {
+		return nil
 	}
-	status := 0
-	lowerMsg := strings.ToLower(msg)
-	switch {
-	case strings.Contains(lowerMsg, "rate limit") || strings.Contains(lowerMsg, "resource exhausted") || strings.Contains(lowerMsg, "too many requests") || strings.Contains(lowerMsg, "quota"):
-		status = http.StatusTooManyRequests
-	case strings.Contains(lowerMsg, "overloaded"):
-		status = http.StatusServiceUnavailable
-	case strings.Contains(lowerMsg, "unauthorized") || strings.Contains(lowerMsg, "invalid api key") || strings.Contains(lowerMsg, "invalid x-api-key") || strings.Contains(lowerMsg, "unauthenticated"):
-		status = http.StatusUnauthorized
-	case strings.Contains(lowerMsg, "permission denied") || strings.Contains(lowerMsg, "forbidden"):
-		status = http.StatusForbidden
-	default:
-		status = http.StatusBadGateway
-	}
-	err := &Error{
-		Message:    msg,
-		HTTPStatus: status,
-	}
-	if isRequestInvalidError(err) {
-		err.Retryable = false
-	} else {
-		err.Retryable = true
-	}
-	return err
+
+	return parseStreamErrorFromEnvelope(trimmed, envelope)
 }
 
 func detectStreamPayloadError(payload []byte) *Error {
