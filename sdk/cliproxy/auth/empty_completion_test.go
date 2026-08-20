@@ -853,6 +853,21 @@ func TestEmptyCompletionPredicate(t *testing.T) {
 			payload:  []byte("event: interaction.created\ndata: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"int_1\",\"object\":\"interaction\",\"status\":\"in_progress\"}}\n\nevent: step.delta\ndata: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"hello\"}}\n\nevent: interaction.completed\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_1\",\"status\":\"completed\",\"steps\":[],\"usage\":{\"output_tokens\":1}}}\n\n"),
 			expected: false,
 		},
+		{
+			name:     "interactions json with media data is not empty",
+			payload:  []byte(`{"id":"interaction_1","object":"interaction","status":"completed","steps":[{"type":"model_output","content":[{"type":"image","mime_type":"image/png","data":"iVBORw0KGgo="}]}]}`),
+			expected: false,
+		},
+		{
+			name:     "interactions json with file_uri is not empty",
+			payload:  []byte(`{"id":"interaction_1","object":"interaction","status":"completed","steps":[{"type":"model_output","content":[{"type":"document","file_uri":"files/123"}]}]}`),
+			expected: false,
+		},
+		{
+			name:     "interactions sse stream with media delta is not empty",
+			payload:  []byte("event: interaction.created\ndata: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"int_1\",\"object\":\"interaction\",\"status\":\"in_progress\"}}\n\nevent: step.delta\ndata: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"content\",\"content\":{\"type\":\"image\",\"data\":\"iVBORw0KGgo=\"}}}\n\nevent: interaction.completed\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_1\",\"status\":\"completed\",\"steps\":[],\"usage\":{\"output_tokens\":0}}}\n\n"),
+			expected: false,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -4770,4 +4785,158 @@ func TestStreamBootstrapDetectorInteractionsScaffoldAllowsFailover(t *testing.T)
 		}
 		assertRotatesToContent(t, ids, executor.firstStream, got.String(), "hello from stream", capture)
 	})
+}
+
+
+func TestExecuteInteractionsMediaOutputNotRotated(t *testing.T) {
+	t.Run("step with inline media data", func(t *testing.T) {
+		executor := &emptyCompletionTestExecutor{
+			executePayloads: map[string][]byte{},
+			executeCalls:    map[string]int{},
+			emptyPayload:    []byte(`{"id":"interaction_1","object":"interaction","status":"completed","steps":[{"type":"model_output","content":[{"type":"image","mime_type":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="}]}],"usage":{"output_tokens":0}}`),
+		}
+		manager, _, model, capture := newEmptyCompletionTestManager(t, executor)
+
+		resp, err := manager.Execute(context.Background(), []string{"claude"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+		if err != nil {
+			t.Fatalf("Execute() error = %v", err)
+		}
+		if !strings.Contains(string(resp.Payload), "iVBORw0KGgo") {
+			t.Fatalf("resp.Payload = %s, want inline image data", string(resp.Payload))
+		}
+		if len(capture.Results()) != 1 || !capture.Results()[0].Success || capture.Results()[0].AuthID != executor.firstExecute {
+			t.Fatalf("first auth should succeed without rotation for media output, results: %+v", capture.Results())
+		}
+	})
+
+	t.Run("step with file_uri", func(t *testing.T) {
+		executor := &emptyCompletionTestExecutor{
+			executePayloads: map[string][]byte{},
+			executeCalls:    map[string]int{},
+			emptyPayload:    []byte(`{"id":"interaction_1","object":"interaction","status":"completed","steps":[{"type":"model_output","content":[{"type":"document","file_uri":"files/abc123xyz"}]}]}`),
+		}
+		manager, _, model, capture := newEmptyCompletionTestManager(t, executor)
+
+		resp, err := manager.Execute(context.Background(), []string{"claude"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+		if err != nil {
+			t.Fatalf("Execute() error = %v", err)
+		}
+		if !strings.Contains(string(resp.Payload), "files/abc123xyz") {
+			t.Fatalf("resp.Payload = %s, want file_uri", string(resp.Payload))
+		}
+		if len(capture.Results()) != 1 || !capture.Results()[0].Success || capture.Results()[0].AuthID != executor.firstExecute {
+			t.Fatalf("first auth should succeed without rotation for file_uri media output, results: %+v", capture.Results())
+		}
+	})
+
+	t.Run("stream delta with media content", func(t *testing.T) {
+		executor := &emptyCompletionTestExecutor{
+			streamPayloads: map[string][][]byte{},
+			streamCalls:    map[string]int{},
+			emptyStreamPayload: [][]byte{
+				[]byte("event: interaction.created\ndata: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"int_1\",\"object\":\"interaction\",\"status\":\"in_progress\"}}\n\n"),
+				[]byte("event: step.start\ndata: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\"}}\n\n"),
+				[]byte("event: step.delta\ndata: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"content\",\"content\":{\"type\":\"image\",\"mime_type\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}}}\n\n"),
+				[]byte("event: step.stop\ndata: {\"event_type\":\"step.stop\",\"index\":0}\n\n"),
+				[]byte("event: interaction.completed\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_1\",\"status\":\"completed\",\"steps\":[],\"usage\":{\"output_tokens\":0}}}\n\n"),
+			},
+		}
+		manager, _, model, capture := newEmptyCompletionTestManager(t, executor)
+
+		stream, err := manager.ExecuteStream(context.Background(), []string{"claude"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
+		if err != nil {
+			t.Fatalf("ExecuteStream() error = %v", err)
+		}
+		if stream == nil {
+			t.Fatal("ExecuteStream() returned nil stream")
+		}
+		var got strings.Builder
+		for chunk := range stream.Chunks {
+			got.Write(chunk.Payload)
+		}
+		if !strings.Contains(got.String(), "iVBORw0KGgo=") {
+			t.Fatalf("stream payload = %q, want media data from first auth", got.String())
+		}
+		if len(capture.Results()) != 1 || !capture.Results()[0].Success || capture.Results()[0].AuthID != executor.firstStream {
+			t.Fatalf("first auth should succeed without rotation for media delta, results: %+v", capture.Results())
+		}
+	})
+}
+
+func TestExecuteStream_InteractionsTerminalCompletedWithoutClosingChannelRotatesAuth(t *testing.T) {
+	executor := &emptyCompletionTestExecutor{
+		streamPayloads:  map[string][][]byte{},
+		streamCalls:     map[string]int{},
+		leaveStreamOpen: true,
+		emptyStreamPayload: [][]byte{
+			[]byte("event: interaction.created\ndata: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"int_1\",\"object\":\"interaction\",\"status\":\"in_progress\"}}\n\n"),
+			[]byte("event: step.start\ndata: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\"}}\n\n"),
+			[]byte("event: interaction.completed\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_1\",\"status\":\"completed\",\"steps\":[],\"usage\":{\"output_tokens\":0}}}\n\n"),
+		},
+		contentStreamPayload: [][]byte{
+			[]byte("event: interaction.created\ndata: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"int_2\",\"object\":\"interaction\",\"status\":\"in_progress\"}}\n\n"),
+			[]byte("event: step.start\ndata: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\"}}\n\n"),
+			[]byte("event: step.delta\ndata: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"content_after_rotation\"}}\n\n"),
+			[]byte("event: step.stop\ndata: {\"event_type\":\"step.stop\",\"index\":0}\n\n"),
+			[]byte("event: interaction.completed\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_2\",\"status\":\"completed\",\"steps\":[],\"usage\":{\"output_tokens\":5}}}\n\n"),
+		},
+	}
+	manager, ids, model, capture := newEmptyCompletionTestManager(t, executor)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+
+	stream, err := manager.ExecuteStream(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
+	if err != nil {
+		t.Fatalf("ExecuteStream() error = %v", err)
+	}
+	if stream == nil {
+		t.Fatal("ExecuteStream() returned nil stream")
+	}
+
+	var got strings.Builder
+	for chunk := range stream.Chunks {
+		got.Write(chunk.Payload)
+	}
+	assertRotatesToContent(t, ids, executor.firstStream, got.String(), "content_after_rotation", capture)
+}
+
+func TestStreamBootstrapDetectorInteractionsTerminalCompletedWithoutClose(t *testing.T) {
+	var detector StreamBootstrapDetector
+	createdChunk := []byte("event: interaction.created\ndata: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"int_1\",\"object\":\"interaction\",\"status\":\"in_progress\"}}\n\n")
+	stepStartChunk := []byte("event: step.start\ndata: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\"}}\n\n")
+	completedChunk := []byte("event: interaction.completed\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_1\",\"status\":\"completed\",\"steps\":[],\"usage\":{\"output_tokens\":0}}}\n\n")
+
+	if detector.Observe(createdChunk) {
+		t.Fatal("Observe(interaction.created) = true, want false")
+	}
+	if detector.Observe(stepStartChunk) {
+		t.Fatal("Observe(step.start) = true, want false")
+	}
+	if detector.Observe(completedChunk) {
+		t.Fatal("Observe(interaction.completed) = true, want false")
+	}
+	if !detector.IsTerminalEmpty() {
+		t.Fatal("IsTerminalEmpty() = false on interaction.completed without closing transport, want true")
+	}
+
+	ch := make(chan cliproxyexecutor.StreamChunk, 3)
+	ch <- cliproxyexecutor.StreamChunk{Payload: createdChunk}
+	ch <- cliproxyexecutor.StreamChunk{Payload: stepStartChunk}
+	ch <- cliproxyexecutor.StreamChunk{Payload: completedChunk}
+	// Channel left open
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+
+	buffered, terminalEmpty, err := readStreamBootstrap(ctx, ch)
+	if err != nil {
+		t.Fatalf("readStreamBootstrap error = %v, want nil", err)
+	}
+	if !terminalEmpty {
+		t.Fatal("readStreamBootstrap terminalEmpty = false, want true")
+	}
+	if len(buffered) != 3 {
+		t.Fatalf("len(buffered) = %d, want 3", len(buffered))
+	}
 }

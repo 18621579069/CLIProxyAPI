@@ -617,21 +617,42 @@ type interactionsStep struct {
 }
 
 type interactionsContent struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
+	Type      string `json:"type"`
+	Text      string `json:"text"`
+	Data      string `json:"data"`
+	FileURI   string `json:"file_uri"`
+	FileUri   string `json:"fileUri"`
+	URL       string `json:"url"`
+	MimeType  string `json:"mime_type"`
+	Mime_Type string `json:"mimeType"`
+}
+
+func (c *interactionsContent) hasMeaningfulContent() bool {
+	if c == nil {
+		return false
+	}
+	if strings.TrimSpace(c.Text) != "" ||
+		strings.TrimSpace(c.Data) != "" ||
+		strings.TrimSpace(c.FileURI) != "" ||
+		strings.TrimSpace(c.FileUri) != "" ||
+		strings.TrimSpace(c.URL) != "" {
+		return true
+	}
+	return false
 }
 
 type interactionsDelta struct {
-	Type      string          `json:"type"`
-	Text      string          `json:"text"`
-	Arguments json.RawMessage `json:"arguments"`
-	Signature string          `json:"signature"`
-	Name      string          `json:"name"`
-	Content   *struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	} `json:"content"`
-	Result json.RawMessage `json:"result"`
+	Type      string               `json:"type"`
+	Text      string               `json:"text"`
+	Data      string               `json:"data"`
+	FileURI   string               `json:"file_uri"`
+	FileUri   string               `json:"fileUri"`
+	URL       string               `json:"url"`
+	Arguments json.RawMessage      `json:"arguments"`
+	Signature string               `json:"signature"`
+	Name      string               `json:"name"`
+	Content   *interactionsContent `json:"content"`
+	Result    json.RawMessage      `json:"result"`
 }
 
 func hasMeaningfulInteractionsArguments(raw json.RawMessage) bool {
@@ -663,6 +684,7 @@ type emptyCompletionAccum struct {
 	geminiTerminal           bool
 	claudeTerminal           bool
 	openAITerminal           bool
+	interactionsTerminal     bool
 	openAIChoicesSeen        map[int]bool
 	openAIChoicesFinished    map[int]bool
 	geminiCandidatesSeen     map[int]bool
@@ -1398,6 +1420,7 @@ func (a *emptyCompletionAccum) evalInteractions(data []byte) bool {
 	switch strings.ToLower(strings.TrimSpace(status)) {
 	case "completed":
 		a.terminal = true
+		a.interactionsTerminal = true
 	case "failed", "cancelled", "error", "blocked", "incomplete":
 		a.terminal = true
 		a.blocked = true
@@ -1408,6 +1431,9 @@ func (a *emptyCompletionAccum) evalInteractions(data []byte) bool {
 
 	if evType == "interaction.completed" {
 		a.terminal = true
+		if !a.blocked {
+			a.interactionsTerminal = true
+		}
 	} else if evType == "interaction.failed" {
 		a.terminal = true
 		a.blocked = true
@@ -1428,10 +1454,14 @@ func (a *emptyCompletionAccum) evalInteractions(data []byte) bool {
 	}
 
 	if chunk.Delta != nil {
-		if strings.TrimSpace(chunk.Delta.Text) != "" {
+		if strings.TrimSpace(chunk.Delta.Text) != "" ||
+			strings.TrimSpace(chunk.Delta.Data) != "" ||
+			strings.TrimSpace(chunk.Delta.FileURI) != "" ||
+			strings.TrimSpace(chunk.Delta.FileUri) != "" ||
+			strings.TrimSpace(chunk.Delta.URL) != "" {
 			a.hasContent = true
 		}
-		if chunk.Delta.Content != nil && strings.TrimSpace(chunk.Delta.Content.Text) != "" {
+		if chunk.Delta.Content != nil && chunk.Delta.Content.hasMeaningfulContent() {
 			a.hasContent = true
 		}
 		if strings.TrimSpace(chunk.Delta.Signature) != "" {
@@ -1487,7 +1517,7 @@ func (a *emptyCompletionAccum) evalInteractionsSteps(steps []interactionsStep) {
 			}
 		}
 		for _, content := range step.Content {
-			if strings.TrimSpace(content.Text) != "" {
+			if content.hasMeaningfulContent() {
 				a.hasContent = true
 			}
 		}
@@ -1739,7 +1769,7 @@ func (s *streamBootstrapState) isEmptyCompletion() bool {
 }
 
 func (s *streamBootstrapState) isTerminalEmpty() bool {
-	return (s.sawDone || s.acc.geminiTerminal || s.acc.claudeTerminal || s.acc.openAITerminal) && s.acc.empty()
+	return (s.sawDone || s.acc.geminiTerminal || s.acc.claudeTerminal || s.acc.openAITerminal || s.acc.interactionsTerminal) && s.acc.empty()
 }
 
 func (s *streamBootstrapState) setExpectedChoices(n int) {
