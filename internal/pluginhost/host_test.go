@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -818,6 +819,222 @@ func TestHostApplyConfigKeepsLoadedVersionWhenPinnedVersionMissing(t *testing.T)
 	}
 }
 
+func TestHostApplyConfigDefersActiveUpdateUntilRestart(t *testing.T) {
+	loader := newExclusiveTestLoader(map[string]*testPlugin{
+		"1.0.0": {
+			registerResult:    validTestPlugin("alpha-v1"),
+			reconfigureResult: validTestPlugin("alpha-v1"),
+		},
+		"2.0.0": {
+			registerResult:    validTestPlugin("alpha-v2"),
+			reconfigureResult: validTestPlugin("alpha-v2"),
+		},
+	})
+	pluginsDir, paths := makeVersionedPluginDir(t, "alpha", "1.0.0")
+	cfgV1 := &config.Config{
+		Plugins: config.PluginsConfig{
+			Enabled: true,
+			Dir:     pluginsDir,
+			Configs: map[string]config.PluginInstanceConfig{
+				"alpha": enabledPluginConfigWithStoreVersion(t, "1.0.0"),
+			},
+		},
+	}
+	cfgV2 := &config.Config{
+		Plugins: config.PluginsConfig{
+			Enabled: true,
+			Dir:     pluginsDir,
+			Configs: map[string]config.PluginInstanceConfig{
+				"alpha": enabledPluginConfigWithStoreVersion(t, "2.0.0"),
+			},
+		},
+	}
+
+	h := NewForTest(loader)
+	h.ApplyConfig(context.Background(), cfgV1)
+	if !h.PluginRegistered("alpha") || !h.pluginIdentityCurrent("alpha", paths["1.0.0"], "1.0.0") {
+		t.Fatalf("initial plugin was not registered at v1: registered=%v", h.PluginRegistered("alpha"))
+	}
+	paths["2.0.0"] = writeVersionedPluginFile(t, pluginsDir, "alpha", "2.0.0")
+	h.ApplyConfig(context.Background(), &config.Config{Plugins: config.PluginsConfig{Dir: pluginsDir}})
+	if h.PluginRegistered("alpha") {
+		t.Fatal("PluginRegistered(alpha) = true after disabling plugins, want no active capability")
+	}
+	if !h.PluginLoaded("alpha") {
+		t.Fatal("PluginLoaded(alpha) = false after disabling plugins, want retained library")
+	}
+	if !h.DeferPluginUpdateUntilRestart("alpha", paths["2.0.0"], "2.0.0", false) {
+		t.Fatal("DeferPluginUpdateUntilRestart() = false, want true for staged v2 while v1 is retained")
+	}
+
+	h.ApplyConfig(context.Background(), cfgV2)
+	h.ApplyConfig(context.Background(), cfgV2)
+	if !h.PluginRegistered("alpha") {
+		t.Fatal("PluginRegistered(alpha) = false, want old v1 to remain effective before restart")
+	}
+	if !h.pluginIdentityCurrent("alpha", paths["1.0.0"], "1.0.0") {
+		t.Fatal("active plugin identity changed before restart")
+	}
+	if h.pluginIdentityCurrent("alpha", paths["2.0.0"], "2.0.0") {
+		t.Fatal("desired v2 became active before restart")
+	}
+	if got := len(h.activeRecords()); got != 1 {
+		t.Fatalf("active record count = %d, want 1 before restart", got)
+	}
+	if plugins := h.RegisteredPlugins(); len(plugins) != 1 || plugins[0].Metadata.Name != "alpha-v1" {
+		t.Fatalf("RegisteredPlugins() = %#v, want effective alpha-v1", plugins)
+	}
+	if openCalls, active := loader.stats(); openCalls != 1 || !active {
+		t.Fatalf("exclusive loader state = calls %d active %v, want one active v1 client", openCalls, active)
+	}
+
+	h.ShutdownAll()
+	fresh := NewForTest(loader)
+	fresh.ApplyConfig(context.Background(), cfgV2)
+	if !fresh.PluginRegistered("alpha") || !fresh.pluginIdentityCurrent("alpha", paths["2.0.0"], "2.0.0") {
+		t.Fatalf("fresh host did not register desired v2: registered=%v", fresh.PluginRegistered("alpha"))
+	}
+	if fresh.pluginIdentityCurrent("alpha", paths["1.0.0"], "1.0.0") {
+		t.Fatal("fresh host retained old v1 identity")
+	}
+	if plugins := fresh.RegisteredPlugins(); len(plugins) != 1 || plugins[0].Metadata.Name != "alpha-v2" {
+		t.Fatalf("fresh RegisteredPlugins() = %#v, want effective alpha-v2", plugins)
+	}
+	if openCalls, active := loader.stats(); openCalls != 2 || !active {
+		t.Fatalf("fresh exclusive loader state = calls %d active %v, want v2 as second active client", openCalls, active)
+	}
+	fresh.ShutdownAll()
+}
+
+func TestHostDeferPluginUpdateFreshInstallDoesNotRequireRestart(t *testing.T) {
+	loader := newExclusiveTestLoader(map[string]*testPlugin{
+		"1.0.0": {
+			registerResult:    validTestPlugin("alpha"),
+			reconfigureResult: validTestPlugin("alpha"),
+		},
+	})
+	pluginsDir, paths := makeVersionedPluginDir(t, "alpha", "1.0.0")
+	h := NewForTest(loader)
+	if h.DeferPluginUpdateUntilRestart("alpha", paths["1.0.0"], "1.0.0", true) {
+		t.Fatal("fresh install was marked restart-required before any active plugin existed")
+	}
+	h.ApplyConfig(context.Background(), &config.Config{
+		Plugins: config.PluginsConfig{
+			Enabled: true,
+			Dir:     pluginsDir,
+			Configs: enabledPluginConfigs("alpha"),
+		},
+	})
+	if !h.PluginRegistered("alpha") {
+		t.Fatal("fresh install did not register immediately")
+	}
+	if openCalls, _ := loader.stats(); openCalls != 1 {
+		t.Fatalf("Open calls = %d, want 1 for fresh install", openCalls)
+	}
+	h.ShutdownAll()
+}
+
+func TestHostDeferPluginUpdateSameIdentityUsesContentChange(t *testing.T) {
+	tests := []struct {
+		name           string
+		contentChanged bool
+		wantRestart    bool
+	}{
+		{name: "identical artifact", contentChanged: false, wantRestart: false},
+		{name: "changed bytes", contentChanged: true, wantRestart: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			loader := newExclusiveTestLoader(map[string]*testPlugin{
+				"1.0.0": {
+					registerResult:    validTestPlugin("alpha"),
+					reconfigureResult: validTestPlugin("alpha"),
+				},
+			})
+			pluginsDir, paths := makeVersionedPluginDir(t, "alpha", "1.0.0")
+			cfg := &config.Config{
+				Plugins: config.PluginsConfig{
+					Enabled: true,
+					Dir:     pluginsDir,
+					Configs: enabledPluginConfigs("alpha"),
+				},
+			}
+			h := NewForTest(loader)
+			h.ApplyConfig(context.Background(), cfg)
+			if got := h.DeferPluginUpdateUntilRestart("alpha", paths["1.0.0"], "1.0.0", tt.contentChanged); got != tt.wantRestart {
+				t.Fatalf("DeferPluginUpdateUntilRestart() = %v, want %v", got, tt.wantRestart)
+			}
+			h.ApplyConfig(context.Background(), cfg)
+			if !h.PluginRegistered("alpha") || !h.pluginIdentityCurrent("alpha", paths["1.0.0"], "1.0.0") {
+				t.Fatal("same active plugin was not kept effective")
+			}
+			if openCalls, _ := loader.stats(); openCalls != 1 {
+				t.Fatalf("Open calls = %d, want 1", openCalls)
+			}
+			if tt.wantRestart {
+				if !h.UnloadPlugin("alpha") {
+					t.Fatal("UnloadPlugin(alpha) = false, want true")
+				}
+				h.ApplyConfig(context.Background(), cfg)
+				if !h.pluginIdentityCurrent("alpha", paths["1.0.0"], "1.0.0") {
+					t.Fatal("plugin did not load after explicit unload cleared deferred state")
+				}
+				if openCalls, _ := loader.stats(); openCalls != 2 {
+					t.Fatalf("Open calls after explicit unload = %d, want 2", openCalls)
+				}
+			}
+			h.ShutdownAll()
+		})
+	}
+}
+
+func TestHostDeferPluginUpdatePreservesPendingDeferralForSameIdentity(t *testing.T) {
+	loader := newExclusiveTestLoader(map[string]*testPlugin{
+		"1.0.0": {
+			registerResult:    validTestPlugin("alpha-v1"),
+			reconfigureResult: validTestPlugin("alpha-v1"),
+		},
+		"2.0.0": {
+			registerResult:    validTestPlugin("alpha-v2"),
+			reconfigureResult: validTestPlugin("alpha-v2"),
+		},
+	})
+	pluginsDir, paths := makeVersionedPluginDir(t, "alpha", "1.0.0", "2.0.0")
+	configForVersion := func(version string) *config.Config {
+		return &config.Config{
+			Plugins: config.PluginsConfig{
+				Enabled: true,
+				Dir:     pluginsDir,
+				Configs: map[string]config.PluginInstanceConfig{
+					"alpha": enabledPluginConfigWithStoreVersion(t, version),
+				},
+			},
+		}
+	}
+
+	h := NewForTest(loader)
+	h.ApplyConfig(context.Background(), configForVersion("1.0.0"))
+	if !h.DeferPluginUpdateUntilRestart("alpha", paths["2.0.0"], "2.0.0", false) {
+		t.Fatal("initial deferred update = false, want true")
+	}
+	if !h.DeferPluginUpdateUntilRestart("alpha", paths["1.0.0"], "1.0.0", false) {
+		t.Fatal("same-identity follow-up = false, want true while an update remains deferred")
+	}
+
+	h.ApplyConfig(context.Background(), configForVersion("2.0.0"))
+	h.ApplyConfig(context.Background(), configForVersion("1.0.0"))
+	if !h.PluginRegistered("alpha") || !h.pluginIdentityCurrent("alpha", paths["1.0.0"], "1.0.0") {
+		t.Fatal("retained v1 was not effective while deferred reloads drained")
+	}
+	if h.pluginIdentityCurrent("alpha", paths["2.0.0"], "2.0.0") {
+		t.Fatal("replacement v2 became active before restart")
+	}
+	if openCalls, active := loader.stats(); openCalls != 1 || !active {
+		t.Fatalf("exclusive loader state = calls %d active %v, want one active v1 client", openCalls, active)
+	}
+	h.ShutdownAll()
+}
+
 func TestHostApplyConfigLogsLoadedWhenRegistrationInvalid(t *testing.T) {
 	var out bytes.Buffer
 	originalOut := log.StandardLogger().Out
@@ -1090,6 +1307,152 @@ func TestHostPluginBusyReportsLoadingPlugin(t *testing.T) {
 	if !h.PluginBusy("alpha") {
 		t.Fatal("PluginBusy(alpha) = false, want true after load")
 	}
+}
+
+func TestHostDeferPluginUpdateWhilePluginLoading(t *testing.T) {
+	loader := newExclusiveTestLoader(map[string]*testPlugin{
+		"1.0.0": {
+			registerResult:    validTestPlugin("alpha-v1"),
+			reconfigureResult: validTestPlugin("alpha-v1"),
+		},
+		"2.0.0": {
+			registerResult:    validTestPlugin("alpha-v2"),
+			reconfigureResult: validTestPlugin("alpha-v2"),
+		},
+	})
+	pluginsDir, paths := makeVersionedPluginDir(t, "alpha", "1.0.0", "2.0.0")
+	if errRemove := os.Remove(paths["2.0.0"]); errRemove != nil {
+		t.Fatalf("Remove(%s) error = %v", paths["2.0.0"], errRemove)
+	}
+	configForVersion := func(version string) *config.Config {
+		return &config.Config{
+			Plugins: config.PluginsConfig{
+				Enabled: true,
+				Dir:     pluginsDir,
+				Configs: map[string]config.PluginInstanceConfig{
+					"alpha": enabledPluginConfigWithStoreVersion(t, version),
+				},
+			},
+		}
+	}
+
+	openStarted := make(chan struct{})
+	releaseOpen := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseOpen) }) }
+	t.Cleanup(release)
+	h := NewForTest(&blockingOpenLoader{
+		inner:   loader,
+		started: openStarted,
+		release: releaseOpen,
+	})
+
+	applyDone := make(chan struct{})
+	go func() {
+		h.ApplyConfig(context.Background(), configForVersion("1.0.0"))
+		close(applyDone)
+	}()
+	waitForHostTestSignal(t, openStarted, "plugin open start")
+	if h.PluginLoaded("alpha") {
+		t.Fatal("PluginLoaded(alpha) = true, want false while plugin is still loading")
+	}
+	if !h.DeferPluginUpdateUntilRestart("alpha", paths["2.0.0"], "2.0.0", false) {
+		t.Fatal("DeferPluginUpdateUntilRestart() = false, want true while v1 is loading")
+	}
+
+	release()
+	waitForHostTestSignal(t, applyDone, "initial plugin load")
+	paths["2.0.0"] = writeVersionedPluginFile(t, pluginsDir, "alpha", "2.0.0")
+	h.ApplyConfig(context.Background(), configForVersion("2.0.0"))
+	if !h.PluginRegistered("alpha") || !h.pluginIdentityCurrent("alpha", paths["1.0.0"], "1.0.0") {
+		t.Fatal("retained v1 was not effective after deferred update")
+	}
+	if h.pluginIdentityCurrent("alpha", paths["2.0.0"], "2.0.0") {
+		t.Fatal("replacement v2 became active before restart")
+	}
+	if openCalls, active := loader.stats(); openCalls != 1 || !active {
+		t.Fatalf("exclusive loader state = calls %d active %v, want one active v1 client", openCalls, active)
+	}
+
+	h.ShutdownAll()
+	fresh := NewForTest(loader)
+	fresh.ApplyConfig(context.Background(), configForVersion("2.0.0"))
+	if !fresh.PluginRegistered("alpha") || !fresh.pluginIdentityCurrent("alpha", paths["2.0.0"], "2.0.0") {
+		t.Fatal("fresh host did not register desired v2")
+	}
+	fresh.ShutdownAll()
+}
+
+func TestHostDeferPluginUpdatePrefersInFlightReplacement(t *testing.T) {
+	loader := newTestSymbolLoader()
+	loader.lookups["alpha"] = newTestSymbolLookup(&testPlugin{
+		registerResult:    validTestPlugin("alpha"),
+		reconfigureResult: validTestPlugin("alpha"),
+	})
+	pluginsDir, paths := makeVersionedPluginDir(t, "alpha", "1.0.0", "2.0.0", "3.0.0")
+	for _, version := range []string{"2.0.0", "3.0.0"} {
+		if errRemove := os.Remove(paths[version]); errRemove != nil {
+			t.Fatalf("Remove(%s) error = %v", paths[version], errRemove)
+		}
+	}
+	configForVersion := func(version string) *config.Config {
+		return &config.Config{
+			Plugins: config.PluginsConfig{
+				Enabled: true,
+				Dir:     pluginsDir,
+				Configs: map[string]config.PluginInstanceConfig{
+					"alpha": enabledPluginConfigWithStoreVersion(t, version),
+				},
+			},
+		}
+	}
+
+	h := NewForTest(loader)
+	h.ApplyConfig(context.Background(), configForVersion("1.0.0"))
+	paths["2.0.0"] = writeVersionedPluginFile(t, pluginsDir, "alpha", "2.0.0")
+	paths["3.0.0"] = writeVersionedPluginFile(t, pluginsDir, "alpha", "3.0.0")
+
+	openStarted := make(chan struct{})
+	releaseOpen := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseOpen) }) }
+	t.Cleanup(release)
+	h.loader = &blockingOpenLoader{
+		inner:   loader,
+		started: openStarted,
+		release: releaseOpen,
+	}
+
+	replacementDone := make(chan struct{})
+	go func() {
+		h.ApplyConfig(context.Background(), configForVersion("2.0.0"))
+		close(replacementDone)
+	}()
+	waitForHostTestSignal(t, openStarted, "replacement plugin open start")
+	if !h.DeferPluginUpdateUntilRestart("alpha", paths["3.0.0"], "3.0.0", false) {
+		t.Fatal("DeferPluginUpdateUntilRestart() = false, want true while replacement v2 is loading")
+	}
+
+	release()
+	waitForHostTestSignal(t, replacementDone, "replacement plugin load")
+	h.ApplyConfig(context.Background(), configForVersion("3.0.0"))
+	if !h.PluginRegistered("alpha") || !h.pluginIdentityCurrent("alpha", paths["2.0.0"], "2.0.0") {
+		t.Fatal("in-flight replacement v2 was not kept effective while v3 was deferred")
+	}
+	if h.pluginIdentityCurrent("alpha", paths["3.0.0"], "3.0.0") {
+		t.Fatal("staged v3 became active before restart")
+	}
+	if loader.openCalls != 2 {
+		t.Fatalf("Open calls = %d, want two calls through the replacement load", loader.openCalls)
+	}
+
+	h.ShutdownAll()
+	fresh := NewForTest(loader)
+	fresh.ApplyConfig(context.Background(), configForVersion("3.0.0"))
+	if !fresh.PluginRegistered("alpha") || !fresh.pluginIdentityCurrent("alpha", paths["3.0.0"], "3.0.0") {
+		t.Fatal("fresh host did not register desired v3")
+	}
+	fresh.ShutdownAll()
 }
 
 func TestHostCanceledInitializationDiscardsBlockedClient(t *testing.T) {
@@ -1554,7 +1917,7 @@ func (c *blockingHostCallClient) Shutdown() {
 }
 
 type blockingOpenLoader struct {
-	inner     *testSymbolLoader
+	inner     pluginLoader
 	started   chan struct{}
 	release   <-chan struct{}
 	startOnce sync.Once
